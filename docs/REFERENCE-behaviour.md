@@ -151,13 +151,15 @@ Two, and deliberately no more.
 | Action | What it does |
 |---|---|
 | `cluster_state_sync.flush_snapshot` | Writes this node's entity state to the shared store immediately, rather than waiting for the next interval. **Refuses on a node that does not hold cluster leadership** — a follower writing would overwrite the leader's snapshot. Does nothing if nothing has changed since the last flush. |
-| `cluster_state_sync.clear_degraded` | Acknowledges the "go-bag was stale or missing at promotion" marker and removes the repair issue it raised. It fixes nothing on its own: the next promotion is what proves the go-bag is healthy, and the marker returns if the condition persists. |
+| `cluster_state_sync.clear_degraded` | Acknowledges the "go-bag was stale or missing at promotion" marker and removes the repair issue it raised. It fixes nothing on its own: the next promotion is what proves the go-bag is healthy, and the marker returns if the condition persists. Also removes "This node kept its own configuration when it took the lease" ([what that means](TROUBLESHOOTING.md#this-node-kept-its-own-configuration-when-it-took-the-lease)). |
 
 There is **no force-promote action**, on purpose. Forcing a promotion bypasses
 the split-brain guard, so it stays a file you have to be on the host to create —
 `touch /run/cluster-sync/force-master` — and it records the bypass in
 `force-master.used`. A button for it would make "both nodes believe they lead"
-something you could cause by accident from a phone.
+something you could cause by accident from a phone. On its own it does not skip
+the version or hold-disk guards; each has its own name to write inside the file,
+and the refusal in the journal prints the exact command.
 
 Both are also wired to buttons on the generated dashboard
 (`cluster-dashboard.yaml` in the bundle).

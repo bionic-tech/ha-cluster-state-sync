@@ -48,7 +48,17 @@ async def async_assign_area(hass: HomeAssistant, entry: ConfigEntry) -> str | No
     """
     try:
         devices = dr.async_get(hass)
-        device = devices.async_get_device(identifiers={(DOMAIN, entry.entry_id)})
+        identifier = (DOMAIN, entry.entry_id)
+        # Home Assistant 2026.10 made identifiers unique per config entry and
+        # deprecated `async_get_device` (it stops working in 2027.8.0). The
+        # replacement does not exist on the declared floor, 2026.6.4, and a
+        # missing method here would be swallowed below as "nothing to file" --
+        # so ask the registry which lookup it has rather than assume.
+        by_identifier = getattr(devices, "async_get_device_by_identifier", None)
+        if by_identifier is not None:
+            device = by_identifier(identifier, entry.entry_id)
+        else:
+            device = devices.async_get_device(identifiers={identifier})
         if device is None:
             # Platforms have not created it yet. Not an error: the caller runs
             # after `async_forward_entry_setups`, and a missing device simply

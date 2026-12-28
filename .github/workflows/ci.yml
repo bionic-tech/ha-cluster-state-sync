@@ -1,7 +1,7 @@
 # AR-0033 — lint + dependency audit + test gate.
 #
 # Python version is pinned to match requirements-dev.txt: the HA release we test
-# against (2026.6.4) requires Python >= 3.14.
+# against (2026.10.4) requires Python >= 3.14.2.
 name: CI
 
 on:
@@ -25,6 +25,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Naming the shell turns `pipefail` on; GitHub's unnamed default leaves it off, and
+# a check piped into `tee` could then never fail its step.
+defaults:
+  run:
+    shell: bash
+
 env:
   PYTHON_VERSION: "3.14"
 
@@ -43,7 +49,7 @@ jobs:
         run: ruff check --output-format=github .
 
   test:
-    name: Tests (HA 2026.6.4)
+    name: Tests (HA 2026.10.4)
     runs-on: ubuntu-latest
     # A real Valkey, matching the engine the fleet runs (READINESS T4). Without
     # it the three Lua scripts in backend.py are exercised only by a double that
@@ -115,7 +121,11 @@ jobs:
     env:
       CLUSTER_SYNC_TEST_VALKEY: "127.0.0.1:6379"
     steps:
+      # Tags, for `test_replay_history.py` — see the `test` job.
       - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -212,7 +222,11 @@ jobs:
     env:
       CLUSTER_SYNC_TEST_VALKEY: "127.0.0.1:6379"
     steps:
+      # Tags, for `test_replay_history.py` — see the `test` job.
       - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -294,7 +308,11 @@ jobs:
     env:
       CLUSTER_SYNC_TEST_VALKEY: "127.0.0.1:6379"
     steps:
+      # Tags, for `test_replay_history.py` — see the `test` job.
       - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           # 🚨 Must be the version Home Assistant requires. Resolving with an
@@ -314,10 +332,21 @@ jobs:
           got=$(python -c "import homeassistant.const as c;print(c.__version__)")
           [ "$got" = "${{ matrix.ha }}" ] || {
             echo "::error::asked for ${{ matrix.ha }}, resolved to $got"; exit 1; }
+      # A new core can be out for weeks before its harness is, and pip then
+      # installs one from 2021 rather than failing.
+      - name: Does a harness exist for this release?
+        id: harness
+        run: python scripts/ha_harness_check.py "${{ matrix.ha }}" | tee -a "$GITHUB_OUTPUT"
       - name: API surface and recorder schema
         run: python scripts/ha_compat_check.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Suite
+        if: steps.harness.outputs.harness == 'true'
         run: pytest -q -rs
+      - name: Suite NOT run
+        if: steps.harness.outputs.harness != 'true'
+        run: |
+          echo "::warning::HA ${{ matrix.ha }}: no test harness published yet, so the suite did NOT run. Only the API surface and recorder schema were checked."
+          echo "🚨 **Suite not run**: no harness for HA ${{ matrix.ha }} yet." >> "$GITHUB_STEP_SUMMARY"
 
   hassfest:
     name: Validate (hassfest)

@@ -51,6 +51,7 @@ from custom_components.cluster_state_sync.fileset import (
     is_excluded,
     scan,
 )
+from custom_components.cluster_state_sync.hold import PRESENCE_FILENAME
 from tests.fakes import FakeBackend
 
 SECRET = "a-test-cluster-secret"
@@ -101,6 +102,27 @@ def test_identity_and_bulk_are_both_collected(tmp_path: pathlib.Path) -> None:
     assert ".storage/core.config_entries" in result.entries
     assert "custom_components/meross_lan/__init__.py" in result.entries
     assert "configuration.yaml" in result.entries
+
+
+@pytest.mark.parametrize("extra", [".", PRESENCE_FILENAME], ids=["config-dir", "by-name"])
+@pytest.mark.parametrize(
+    "stored",
+    [[], [p for p in DEFAULT_FILESET_EXCLUSIONS if p != PRESENCE_FILENAME]],
+    ids=["empty", "saved-by-0.6.3"],
+)
+def test_the_disk_marker_is_excluded_whatever_the_stored_list_says(
+    tmp_path: pathlib.Path, stored: list[str], extra: str
+) -> None:
+    """A stored exclusion list REPLACES the default, and every install that ran
+    the wizard before the marker existed has one without it. Replicated, the
+    marker would appear on the bare mountpoint of an unplugged disk."""
+    root = _tree(tmp_path)
+    (root / PRESENCE_FILENAME).write_text("installed\n")
+
+    result = scan(root, secret=SECRET, exclusions=stored, extra_paths=(extra,))
+
+    assert PRESENCE_FILENAME not in result.entries
+    assert "configuration.yaml" in result.entries, "control: the scan did collect files"
 
 
 def test_unchanged_files_are_not_re_read(tmp_path: pathlib.Path) -> None:

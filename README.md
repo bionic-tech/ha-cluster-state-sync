@@ -33,7 +33,7 @@ This puts a **second machine on standby**. Both talk to a small shared
 noticeboard. The active one keeps writing what everything is doing; the standby
 keeps a copy of your logins and settings. If the active one dies, the standby
 notices within about half a minute and takes over — **working again in about a
-hundred seconds**, with your accounts, your integrations and your last known states
+hundred seconds**, with your accounts, your integrations and the states you replicate
 already in place.
 
 **What it does not do**, plainly:

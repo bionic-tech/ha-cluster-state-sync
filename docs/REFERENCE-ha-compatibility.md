@@ -114,9 +114,9 @@ Exit code 1 if anything moved.
    copy it across. The `statistics_schema_mismatch` repair will clear itself
    on the next pull.
 
-The go-bag, the lease, the promoter and the radios are unaffected by a Home
-Assistant version change — they are host artefacts and do not import Home
-Assistant at all.
+The go-bag, the lease, the promoter and the radios do not import Home Assistant, so
+a version change does not break them. But since 0.7.0 a standby **refuses to take
+over while the two versions differ**, so there is no failover between steps 3 and 4.
 
 ---
 
@@ -125,7 +125,9 @@ Assistant at all.
 | Thing | Value | Why |
 |---|---|---|
 | `hacs.json` `homeassistant` | 2026.6.4 | The **minimum**, which is a promise about every release above it — not only the pinned one |
-| Verified range | 2026.6.4 → 2026.9.2 | Latest patch of every minor in between, each a full suite run: 2026.6.4, 2026.7.4, 2026.8.3, 2026.9.2 |
+| Full suite passed on | 2026.6.4, 2026.7.4, 2026.8.3, 2026.9.4, 2026.10.4 | One patch of each minor, in one CI run on 2026-12-24, **before the 0.7.0 changes were merged**. Other patches were not run in it. 2026.9.2 passed in an earlier run |
+| 0.7.0 itself | 2026.10.4 | The full suite, on this one release |
+| Not tested by the suite | 2026.11.3, 2026.12.3 | No test harness existed for them on 2026-12-24. Only the API surface and recorder schema were checked, and passed |
 | `manifest.json` `requirements` | `redis>=5.0.0,<7` | Upper bound so a major bump cannot arrive unannounced |
 | Python | ≥ 3.14 | Home Assistant's own floor, not ours |
 

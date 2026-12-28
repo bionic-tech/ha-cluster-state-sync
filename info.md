@@ -51,7 +51,7 @@ genuinely bother you, then yes.
 
 | | |
 |---|---|
-| **Your state survives** | Entities come back as they were, restored *before* automations start, so nothing acts on stale readings |
+| **Your state survives** | Entities in the domains you replicate come back as they were, restored *before* automations start, so nothing acts on stale readings |
 | **Your logins survive** | The standby holds a sealed copy of `.storage` — you are not locked out of your own house |
 | **Your long-term history survives** | Years of energy and climate data cross between nodes. Recent logbook detail does not — see below |
 | **It tells you when it is unhappy** | Problems appear in **Settings → Repairs** with the action named, not buried in a log |

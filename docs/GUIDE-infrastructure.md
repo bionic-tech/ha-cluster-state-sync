@@ -145,7 +145,7 @@ flowchart TD
     H -->|"No, the standby"| B["Hold on BOTH nodes,<br/>then work freely"]
     H -->|"Yes"| L["Hold on BOTH nodes first"]
     L --> W["Then restart, patch, reboot"]
-    B --> C["Clear the hold. Watch one cycle."]
+    B --> C["Clear the hold, leader first.<br/>Watch one cycle."]
     W --> C
 ```
 
@@ -163,14 +163,71 @@ something small.
 # On BOTH nodes, before any planned work:
 /etc/cluster-sync/cluster-hold.sh on "patching the standby"
 
-# ... do the work ...
-
-/etc/cluster-sync/cluster-hold.sh off      # on both, and check you did
+# ... do the work, then clear it in the order below ...
 ```
 
-The hold is per-node and both matter: it stops a held node taking a free lease
-as well as giving one away. There is also a **Maintenance hold** switch on the
-Cluster panel, which does the same thing for the node you are looking at.
+Each node has its own hold, and there is one for the whole cluster. `on` sets this
+node's and the cluster's; `off` clears this node's and the cluster's. So run `on` on
+both, or the other node has nothing of its own once you run `off` here. The
+**Maintenance hold** switch on the Cluster panel does the same as the script.
+
+#### Clearing the hold: the leader first
+
+**Never clear the standby first.** If the lease is free, the standby takes it and
+starts Home Assistant while the held leader is still serving: two live at once.
+
+1. On the standby, `cluster-hold.sh status` must show `hold ON  (local)`. If it does
+   not, run `cluster-hold.sh on` there first.
+2. On the node that was leading, `cluster-hold.sh off`. Wait 30 seconds.
+3. Confirm it leads: there, `cat /run/cluster-sync/vrrp-state` says `MASTER`, and
+   **Cluster leader** on the panel names that node. If not, stop here, leave the
+   standby held, and read `journalctl -u cluster-promoter` on the leader.
+4. Only then, `cluster-hold.sh off` on the standby.
+
+If `off` says it could not confirm the cluster-wide hold was cleared, run it again on
+the same node once the store answers. Do not go to the other node instead.
+
+**If the old leader's host is up but Home Assistant is stopped there**, keep to the
+order. While that node is held it renews the lease without checking Home Assistant, so
+clearing the standby first achieves nothing. After step 2, look at its journal. It
+normally logs `RELEASING the lease` within about 20 seconds, `vrrp-state` says `BACKUP`,
+and you go straight to step 4. This takes up to 2 minutes if the node took the lease
+only just before, or up to 10 if it did and its container is also restarting. It will
+not take the lease back for 15 minutes. If the host rebooted under the hold, the node may instead
+take the lease and start Home Assistant: then step 3 applies as written.
+
+**If the old leader's host is off**, step 2 is impossible and a held standby will not
+take over. Only then is the standby cleared without it:
+
+1. Confirm that the host is off. A host that does not answer may still be serving. If it
+   is on and you cannot use step 2, both its promoter and Home Assistant must be stopped:
+   there, `systemctl stop cluster-promoter.timer`, then stop the Home Assistant container.
+2. Run `cluster-hold.sh off` on the standby. It clears the cluster-wide hold too, and the
+   standby takes the lease within about a minute.
+3. When the old leader's host comes back, Docker may start Home Assistant there by
+   itself, and that node's own hold keeps the promoter from stopping it: two live at
+   once. Stop it, and run `cluster-hold.sh off` there once the standby leads. Start
+   `cluster-promoter.timer` again if you stopped it.
+
+If the standby does not seem to take over, first run `cat /run/cluster-sync/vrrp-state`
+on it. `MASTER` means it already has: Home Assistant is starting, so wait for it. For
+anything else, read `journalctl -u cluster-promoter` there:
+
+- `REFUSING to promote`: see [Troubleshooting](TROUBLESHOOTING.md#a-node-says-refusing-to-promote).
+- `NOT attempting to take the lease`: this node gave the lease up less than 15 minutes
+  ago and is waiting that out.
+- `could not be read`: the store did not answer the question whether there is a hold.
+- `cannot reach Valkey` or `lost the connection`: the store is down, and nothing takes
+  over until it answers.
+- Nothing new: either the promoter is not running (`systemctl status
+  cluster-promoter.timer`), or another node holds the lease because the old leader is
+  still renewing it. For the second, go back to step 1.
+
+Only while `vrrp-state` does **not** say `MASTER`, you can run
+`sudo /etc/cluster-sync/cluster-promoter.sh --adopt` on the standby. It prints who holds
+the lease (`lease held by ...`) and ends the 15-minute wait. **Never run it on a node that
+has just taken over:** it cancels the time allowed for Home Assistant to start, and the
+next check can stop it.
 
 > [!CAUTION]
 > **Clear it afterwards.** A node left on hold will not fail over. Nothing
@@ -190,8 +247,40 @@ Order that works and needs no thought:
 2. Update the standby. Reboot it if the kernel changed.
 3. Wait for it to come back and its promoter timer to be active again.
 4. Update the leader. Reboot it if needed.
-5. Clear the hold on both.
+5. Clear the hold, [leader first](#clearing-the-hold-the-leader-first).
 6. Watch one promoter cycle. Confirm one node is leader and the other is not.
+
+> [!IMPORTANT]
+> **When the update is Home Assistant itself, there is no failover until both
+> nodes run the same version.** From the first node you update to the second,
+> the standby refuses to take over, and that includes a real failure of the
+> leader. This is deliberate: an older Home Assistant opening files a newer one
+> wrote can lose your configuration. So do both nodes in one sitting, and do not
+> stop half way overnight.
+
+Two things to check before you clear the hold in step 5:
+
+- **On a cold standby, "update" means the image its container would start.** Its
+  Home Assistant is stopped, so nothing there updates by itself. With
+  `docker start` that means recreating the container from the new image; with
+  compose, changing the tag and running `docker compose pull`.
+- **Compare the two versions yourself.** A held node does not run this check, so
+  a mismatch stays silent until the hold is off:
+
+```bash
+# Started with `docker start`: the existing container is what starts.
+docker inspect --format '{{ index .Config.Labels "io.hass.version" }}' <ha-container>
+
+# Started with compose: the image the compose file names now is what starts, not
+# the existing container's. This prints image names only (it may list other
+# services too); the full `docker compose config` prints your secrets.
+docker compose config --images <service>
+docker image inspect --format '{{ index .Config.Labels "io.hass.version" }}' <image>
+```
+
+After the hold is off, a standby that cannot take over says `REFUSING to promote`
+in its journal every ten seconds. See
+[Troubleshooting](TROUBLESHOOTING.md#a-node-says-refusing-to-promote).
 
 ### Level 2 — you deliberately run both
 
@@ -207,7 +296,8 @@ drift apart is a pair that fails over into something subtly different.
 
 **Update the standby first, always.** It is the node whose failure costs you
 nothing, and it is the only free test you will get of the version you are about
-to put on the leader.
+to put on the leader. Then finish the job: until the leader has the same Home
+Assistant version, the standby will not take over (see the box in Level 1).
 
 ### Level 3 — a fleet, a change window, and a reboot policy
 
@@ -222,7 +312,7 @@ Three things worth automating, in this order:
 1. **A check that the hold is clear.** The failure mode of this whole procedure
    is a hold left on, and it is silent.
 2. **A check that both nodes run the same versions** of the four pinned things
-   above.
+   above. For Home Assistant a difference is not just drift: it means no failover.
 3. **An alert if a promoter timer is not active.** A stopped promoter is a node
    that cannot promote, and nothing else notices.
 
@@ -305,7 +395,7 @@ use:
 1. Set the hold on both nodes.
 2. Restart Home Assistant on the **leader**.
 3. Confirm the peer did **not** promote — that is the whole point of the hold.
-4. Clear the hold on both.
+4. Clear the hold, [leader first](#clearing-the-hold-the-leader-first).
 5. Confirm the cluster still reports one leader and one follower.
 
 **The failover drill**, which you should do at least once and after any change

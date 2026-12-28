@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
@@ -24,6 +26,8 @@ from .entity import ClusterSyncDiagnosticEntity, ClusterViewEntity
 from .fileset import FilesetPublisher
 from .hold import hold_origin, hold_path, hold_text, read_hold, reason_of
 from .ingress import IngressProbe
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
@@ -216,9 +220,9 @@ class MaintenanceHoldBinarySensor(ClusterSyncDiagnosticEntity, BinarySensorEntit
     ) -> None:
         super().__init__(coordinator, entry, "maintenance_hold")
         self._config_dir = config_dir
-        self._held = False
+        self._held: bool | None = None  # unknown until the first read
         self._reason = ""
-        self._scope = "none"
+        self._scope = "unknown"
         self._origin = ""
 
     async def async_added_to_hass(self) -> None:
@@ -243,10 +247,19 @@ class MaintenanceHoldBinarySensor(ClusterSyncDiagnosticEntity, BinarySensorEntit
         a second connection. A node can be held by a hold it did not set, and
         before 0.6.0 this entity could not see that at all: it reported a
         healthy cluster while the peer sat suspended.
+
+        If that half cannot be read, the scope is "unknown", and so is the state
+        unless the local flag is on.
         """
         local_text = await self.hass.async_add_executor_job(hold_text, self._config_dir)
+        held: bool | None
         held, reason = await self.hass.async_add_executor_job(read_hold, self._config_dir)
-        shared = await self._async_cluster_hold()
+        shared, unreadable = None, False
+        try:
+            shared = await self.coordinator.backend.read_cluster_hold()
+        except Exception:  # noqa: BLE001 — a diagnostic never breaks the poll
+            _LOGGER.debug("Could not read the cluster-wide maintenance hold", exc_info=True)
+            unreadable = True
 
         if shared is not None:
             held, reason = True, reason_of(shared)
@@ -255,26 +268,16 @@ class MaintenanceHoldBinarySensor(ClusterSyncDiagnosticEntity, BinarySensorEntit
             scope, origin = "local", (hold_origin(local_text) or "unknown")
         else:
             scope, origin = "none", ""
+        if unreadable:
+            held, scope = held or None, "unknown"
 
         if (held, reason, scope, origin) != (self._held, self._reason, self._scope, self._origin):
             self._held, self._reason, self._scope, self._origin = held, reason, scope, origin
             self.async_write_ha_state()
 
-    async def _async_cluster_hold(self) -> str | None:
-        """The cluster-wide hold, or None — never raising.
-
-        A diagnostic that raised here would take the coordinator update with
-        it, so a backend blip would stop this entity reporting the very state
-        it exists to report.
-        """
-        try:
-            return await self.coordinator.backend.read_cluster_hold()
-        except Exception:  # noqa: BLE001 — a diagnostic never breaks the poll
-            return None
-
     @property
-    def is_on(self) -> bool:
-        """True means failover is suspended.
+    def is_on(self) -> bool | None:
+        """True means failover is suspended, None that it could not be read.
 
         `SAFETY` device class, so on renders as "Unsafe" -- which is exactly
         right: a held cluster is one outage away from an incident, and the
@@ -289,7 +292,7 @@ class MaintenanceHoldBinarySensor(ClusterSyncDiagnosticEntity, BinarySensorEntit
             # Scope answers "does this bind the peer too", which is the
             # question a one-sided hold silently answered wrong. `set_by`
             # answers "where do I go to clear it".
-            "scope": self._scope if self._held else None,
+            "scope": self._scope if self._held is not False else None,
             "set_by": (self._origin or "unknown") if self._held else None,
             "flag_file": str(hold_path(self._config_dir)),
         }

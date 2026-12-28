@@ -381,6 +381,119 @@ again. Do this when you are in front of the machines, not on a Friday.
 > It is inert there: the integration reads it as text and emits it for you to
 > install deliberately. Copying the integration does not install the promoter.
 
+**Upgrading later: every node, or none.** Updating the integration (HACS)
+never touches `/etc/cluster-sync/`. Install a new release on ALL nodes with
+`scripts/upgrade_host_bundle.py`, which renders each node's bundle with that
+node's values and stops at the first failure:
+
+1. **Check that a node leads**: **Cluster leader** on the panel names it. If it names
+   none, do [this](#if-no-node-leads) first.
+2. **Hold both nodes, before anything restarts Home Assistant.** On each one:
+   `sudo /etc/cluster-sync/cluster-hold.sh on "bundle upgrade"`. Then
+   `cluster-hold.sh status` must show `hold ON` for `(local)` and `(cluster)` on both.
+   - The leader needs its own local hold as well as the cluster-wide one: without it, a
+     Home Assistant restart there replaces yours with an automatic hold that ends after
+     300 seconds. The script refuses that automatic hold.
+   - From here until step 7 there is no automatic failover.
+3. **Update the integration on the leader** and restart Home Assistant. Give it a minute
+   once it is up: it publishes its Home Assistant version, and a standby refuses to
+   promote until that is there and matches its own image. If the standby's Home
+   Assistant is running too, update it there as well.
+4. **Prepare the script** on a machine with Python 3.14.2 or later that can reach every
+   node with an SSH key and passwordless `sudo`. Use a clean checkout at the release tag
+   (`v<version>`); anything else is refused. It imports the integration, so it needs
+   Home Assistant's Python packages. Use a virtualenv outside the checkout:
+
+   ```bash
+   python3.14 -m venv ../venv && ../venv/bin/pip install -r requirements-dev.txt
+   cp docs/examples-upgrade-nodes.json ../nodes.json
+   ```
+
+   Fill in `../nodes.json`: every node, standby first, current leader last.
+5. **Dry run**, which changes nothing:
+   `../venv/bin/python scripts/upgrade_host_bundle.py --nodes ../nodes.json --version <version>`.
+   Upgrading from 0.6.3 or earlier, it names `presence-file` as a setting only in
+   the render: that is the new disk check. Accept it with
+   `--allow-setting-change presence-file` on both runs.
+   - Then it reports that `.cluster_sync_present` is missing on each node. That
+     file sits beside the hold flag and tells the promoter the config disk is
+     mounted; without it the node refuses every failover. The script never
+     creates it. It prints which disk the config path is on: check that is the
+     disk you expect, not your root filesystem under an unmounted path, then run
+     the `sudo touch ...` it prints on that node. (`install.sh` creates the file
+     too, so a node installed with 0.7.0 or later already has it.)
+6. **The same command with `--apply`.** It refuses if any node, even one that needs no
+   change, does not see the cluster-wide hold. It also needs the promoters' journals to
+   show exactly one node renewing the lease, and that node must be the last in
+   your file. It stops if the lease moves.
+7. **Lift the hold** once the dry run says all nodes match and the leader's journal still
+   says `Renewed the lease`: [leader first](GUIDE-infrastructure.md#clearing-the-hold-the-leader-first).
+   The script never lifts it. If a node then says `REFUSING to promote`, see
+   [Troubleshooting](TROUBLESHOOTING.md#a-node-says-refusing-to-promote).
+
+#### If no node leads
+
+A held node renews a lease it has but never takes a free one. So if the lease ran out
+during a hold, no node leads until the hold is lifted, and the upgrade script refuses.
+
+This order is for a cold standby: Home Assistant runs on exactly one node, and is
+stopped on the other. If it runs on both, or on neither, stop: decide which node has the
+configuration you want before you lift anything. On a warm cluster do not use it either:
+taking the lease can stop Home Assistant and replace its configuration with the
+replicated copy.
+
+1. On both nodes, `journalctl -u cluster-promoter -n 5` must show a maintenance hold and
+   `Not holding the lease`. If it shows an error instead, fix that first; it is usually
+   the store.
+2. On the node where Home Assistant is **stopped**, run `cluster-hold.sh on`, and check
+   that `status` shows `hold ON  (local)`. This is what keeps it from taking the lease.
+3. On the node where Home Assistant is **running**, check three things:
+   - It answers on that host, at the `HA_URL` in `/etc/cluster-sync/cluster-promoter.sh`.
+   - `/run/cluster-sync/release-holddown` is missing, or more than 15 minutes old. If it
+     is newer, wait: lifting the hold now would stop Home Assistant.
+   - With compose, the compose file still names the version that is running. Taking the
+     lease can run `up -d`.
+4. There, run `cluster-hold.sh off`. Wait a minute. **Cluster leader** on the panel must
+   name this node. Do not rely on `vrrp-state` here: it may have said `MASTER` all along.
+   If the panel does not name it, run `on` again and read the journal.
+5. There, run `cluster-hold.sh on` again. Both nodes are now held and one leads: carry on
+   from step 3 of the upgrade.
+
+What a refusal means:
+
+- **"nodes.json does not describe this host"**: a setting in that node's
+  installed files (how Home Assistant is started, for example) differs from what
+  your file would produce. Settings are named, values are not shown. Fix the
+  file. If the release notes say that setting changed, accept it by name with
+  `--allow-setting-change <name>`, once per setting.
+- **"cannot be read from ...; compare it by hand"**: the installed file does not
+  show that setting in a form the script knows, usually because someone edited
+  it. The upgrade would replace that edit. Compare the file with what you want,
+  put the value in your file, then accept it with `--allow-setting-change <name>`.
+- **"would refuse every failover"**: the marker is missing; see step 5.
+- **"holds no .storage"**: the config disk on that node is probably not mounted.
+  Mount it. Do not create the marker by hand there.
+- **"is a symlink"**: a file it would replace is a link. Put a real file there.
+- **"units differ"**: a systemd unit or the tmpfiles fragment changed, on disk in
+  `/etc/cluster-sync/` or in the copy systemd reads. Regenerate that node's
+  bundle and run its `install.sh`. The wizard writes only the bundle of the node it
+  runs on, so Home Assistant has to be running there.
+- **"may be old, new or mixed"**: the connection was lost while files were being
+  moved. Keep the hold ON and do the dry run again to see. Replaced files have a
+  `.bak-<version>-<time>` copy beside them; there is no automatic rollback.
+
+Only known settings are compared. Any other hand edit to a file the dry run
+lists is replaced without a warning, and survives only in its `.bak-*` copy.
+
+A lost connection before that point changes no installed file. It can leave a
+`/etc/cluster-sync/.staged-*` directory, which nothing reads and you can delete.
+
+The `bundle_parity` repair fires at once when the nodes' fingerprints disagree.
+When a node, fingerprint or release stamp is missing, or the stamps differ, it
+waits for a second bad check in a row (checks are hourly), so one missed
+heartbeat does not raise it. It exists because a standby once ran a decider 38
+days older than its leader, unnoticed.
+
 ---
 
 ## 5. Why that order

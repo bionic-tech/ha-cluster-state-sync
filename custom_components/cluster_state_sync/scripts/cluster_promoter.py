@@ -51,13 +51,16 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+import hashlib
 import json
 import os
 import pathlib
+import shlex
 import subprocess
 import sys
+import threading
 import time
-from typing import Any
+from typing import Any, NamedTuple
 import urllib.error
 import urllib.request
 
@@ -69,7 +72,7 @@ try:  # imported as part of the integration package, e.g. by the tests
         RENEW_ONLY_SCRIPT,
         lease_ttl_ms,
     )
-    from .resp import DEFAULT_DB, PASSWORD_ENV, ValkeyClient, ValkeyError
+    from .resp import DEFAULT_DB, PASSWORD_ENV, ServerReplyError, ValkeyClient, ValkeyError
 except ImportError:  # run as a standalone script on the host, with its siblings beside it
     from lease import (  # type: ignore[no-redef]
         FORCE_SCRIPT,
@@ -78,7 +81,13 @@ except ImportError:  # run as a standalone script on the host, with its siblings
         RENEW_ONLY_SCRIPT,
         lease_ttl_ms,
     )
-    from resp import DEFAULT_DB, PASSWORD_ENV, ValkeyClient, ValkeyError  # type: ignore[no-redef]
+    from resp import (  # type: ignore[no-redef]
+        DEFAULT_DB,
+        PASSWORD_ENV,
+        ServerReplyError,
+        ValkeyClient,
+        ValkeyError,
+    )
 
 #: Default lease TTL, in seconds. Mirrors `const.LEASE_TTL_SECONDS`, repeated
 #: rather than imported for the same reason `resp.DEFAULT_DB` repeats
@@ -225,6 +234,10 @@ class PromoterError(Exception):
     """
 
 
+class _StoreTooSlow(ValkeyError):
+    """A forced tick ran out of the time it gives the store. Nothing was refused."""
+
+
 def _leader_key(namespace: str) -> str:
     """`const.leader_key`, repeated rather than imported.
 
@@ -233,6 +246,510 @@ def _leader_key(namespace: str) -> str:
     here instead of shared.
     """
     return f"ha:cluster_state_sync:{namespace}:leader"
+
+
+def _leader_version_key(namespace: str) -> str:
+    """Mirrors `const.leader_version_key` -- the leader's Home Assistant version.
+
+    Repeated rather than imported, as `_leader_key` is (ADR-005).
+    `test_promotion_guards.py` fails if the two ever drift: the leader would
+    publish to one key while every standby read another and refused forever.
+    """
+    return f"ha:cluster_state_sync:{namespace}:leader_ha_version"
+
+
+#: The label every official Home Assistant image carries. Read from the
+#: container rather than asked of a process: a cold standby has no process.
+IMAGE_VERSION_LABEL = "io.hass.version"
+
+
+class _VersionRecord(NamedTuple):
+    """The Home Assistant version the store holds, and which node said so.
+
+    `publisher` is not always who leads now: a promoted peer publishes only once
+    its Home Assistant is up, and after an outage nobody leads at all.
+    """
+
+    version: str | None
+    publisher: str | None = None
+    unknown: str = ""  # why there is no version
+
+    def __str__(self) -> str:
+        if self.version is None:
+            return self.unknown
+        return (
+            f"the Home Assistant version on record is {self.version}, "
+            f"published by {self.publisher or 'a node it does not name'}"
+        )
+
+
+def _read_leader_version(client: Any, namespace: str) -> _VersionRecord:
+    """What the last leader published, or a record saying why there is none.
+
+    🚨 No version means UNKNOWN, and unknown refuses. Every failure lands there on
+    purpose -- a store that will not answer, a key nobody has written, a
+    payload that will not parse, a field of the wrong type. None of those has
+    been shown to match, and "could not check" is the reading this guard
+    exists to stop being treated as "fine".
+
+    They all refuse, but they are not the same fault: "nobody published" sends an
+    operator to the leader, a failed read sends them to the store.
+    """
+    try:
+        raw = client.get(_leader_version_key(namespace))
+    except _StoreTooSlow as err:
+        return _VersionRecord(
+            None, unknown=f"the Home Assistant version on record was not read, because {err}"
+        )
+    except Exception:  # noqa: BLE001 - unreadable is unknown, and unknown refuses
+        return _VersionRecord(
+            None, unknown="the Home Assistant version on record could not be read from the store"
+        )
+    if not raw:
+        return _VersionRecord(
+            None,
+            unknown="no Home Assistant version is on record (no node has led on a release "
+            "that publishes it, or the store lost it)",
+        )
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError):
+        payload = None
+    if not isinstance(payload, dict):
+        payload = {}
+    version, publisher = payload.get("ha_version"), payload.get("node_id")
+    if not isinstance(version, str) or not version.strip():
+        return _VersionRecord(
+            None, unknown="what the store holds as the Home Assistant version is not a version"
+        )
+    return _VersionRecord(
+        version.strip(), publisher if isinstance(publisher, str) and publisher else None
+    )
+
+
+#: How long reading the local version may take, however many docker calls it
+#: needs. The unit is killed at 150s (`bundle._promoter_service`) and a
+#: promotion may use NOTIFY_TIMEOUT_SECONDS of that.
+IMAGE_VERSION_TIMEOUT_SECONDS = 10.0
+
+_LABEL_FORMAT = '{{ index .Config.Labels "' + IMAGE_VERSION_LABEL + '" }}'
+
+
+def _docker_output(cmd: list[str], timeout: float) -> str | None:
+    """What a command printed, or None if it failed in any way.
+
+    🚨 Never report the output or the error: `docker compose config` prints
+    every secret in the project, and its complaints can quote them.
+    """
+    if timeout <= 0:
+        return None
+    try:
+        out = subprocess.run(  # noqa: S603 - fixed argv, no operator text as shell
+            cmd, capture_output=True, text=True, errors="replace", timeout=timeout, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
+def _version_label(printed: str | None) -> str | None:
+    """The version in a printed label, or None for anything that is not one.
+
+    🚨 That includes docker's `<no value>`, which it prints for a missing label
+    WITH EXIT 0 -- two nodes that both lack the label would otherwise "match".
+    """
+    version = (printed or "").strip()
+    return version if version and not version.startswith("<") else None
+
+
+def _image_version_reader(container: str) -> Callable[[], str | None]:
+    """Build a callable reading the Home Assistant version of a container's image.
+
+    From the image LABEL, because on a cold standby the container is stopped
+    and there is no process to ask -- and the label is readable either way
+    (measured 2026-11-16: 2026.6.4 on the stopped standby, 2026.10.4 on the
+    serving leader). `.HA_VERSION` in the config directory was rejected: it is
+    written by whichever core last ran THERE, which is not what `docker start`
+    is about to run.
+
+    Right for `docker start` only, which starts this very container. Compose
+    may not: see `_compose_image_version_reader`.
+    """
+
+    def read() -> str | None:
+        cmd = ["docker", "inspect", "--format", _LABEL_FORMAT, container]
+        return _version_label(_docker_output(cmd, IMAGE_VERSION_TIMEOUT_SECONDS))
+
+    return read
+
+
+#: Pull policies under which `up -d` runs an image that is already here. Any
+#: other one ("always", "daily", "build"...) may fetch or build a different image
+#: at the moment of promotion, so the local one proves nothing.
+_LOCAL_PULL_POLICIES = (None, "", "missing", "if_not_present", "never")
+
+
+def _compose_image(rendered: str | None, service: str) -> str | None:
+    """The local image `up -d` would start `service` from, or None if unknown."""
+    try:
+        entry = json.loads(rendered or "")["services"][service]
+        image, policy = entry.get("image"), entry.get("pull_policy")
+    except (ValueError, TypeError, LookupError, AttributeError):
+        return None  # and say nothing: see `_docker_output`
+    if not isinstance(image, str) or not image or policy not in _LOCAL_PULL_POLICIES:
+        return None
+    return image
+
+
+def _compose_image_version_reader(
+    *, service: str, file: str = "", profile: str = "", env_file: str = ""
+) -> Callable[[], str | None]:
+    """The same answer where Home Assistant is started with `docker compose up -d`.
+
+    `up -d` recreates the container when the project file names another image,
+    so the existing container's label describes what ran LAST time. Ask compose
+    which image it would use, then read that image's label.
+
+    Built like `bundle._compose_prefix`, env file sourced and all, or it would
+    render a different project from the one the promotion starts;
+    `test_the_guard_asks_about_the_very_project_the_promotion_starts` compares them.
+    """
+    compose = ["docker", "compose"]
+    if file:
+        compose += ["-f", file]
+    if profile:
+        compose += ["--profile", profile]
+    compose += ["config", "--format", "json", service]
+    if env_file:
+        # Paths travel as arguments, never as script text. The env file's own
+        # output must not land in front of the JSON.
+        script = 'set -euo pipefail; set -a; . "$1" >/dev/null; set +a; shift; exec "$@"'
+        compose = ["bash", "-c", script, "bash", env_file, *compose]
+
+    def read() -> str | None:
+        deadline = time.monotonic() + IMAGE_VERSION_TIMEOUT_SECONDS
+        image = _compose_image(_docker_output(compose, IMAGE_VERSION_TIMEOUT_SECONDS), service)
+        if image is None:
+            return None
+        cmd = ["docker", "image", "inspect", "--format", _LABEL_FORMAT, image]
+        return _version_label(_docker_output(cmd, deadline - time.monotonic()))
+
+    return read
+
+
+#: What an operator writes INSIDE the force file to skip one promotion guard.
+#: One name per guard and no name for both, deliberately: "the versions differ
+#: and I accept that" must never also mean "I cannot see whether this node is
+#: held". Lines in the force file rather than files of their own, so removing
+#: `force-master` removes every skip with it -- a skip left behind would be
+#: picked up silently by the next plain `touch force-master`.
+SKIP_VERSION_GUARD = "skip-version-guard"
+SKIP_PRESENCE_GUARD = "skip-presence-guard"
+GUARD_SKIPS = (SKIP_PRESENCE_GUARD, SKIP_VERSION_GUARD)
+
+
+def _read_force(force_path: pathlib.Path) -> str | None:
+    """The force file's text, or None when there is no force file.
+
+    Present but unreadable is a plain force: a skip that could not be read was
+    not given.
+    """
+    try:
+        return force_path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ""
+
+
+def _guard_skips(text: str, force_path: pathlib.Path) -> set[str]:
+    """The guards this force file names. Empty for the plain `touch` case.
+
+    An unrecognised line is reported rather than ignored, because the operator
+    who mistyped it believes the guard is off.
+    """
+    lines = {line.strip() for line in text.splitlines() if line.strip()}
+    for unknown in sorted(lines.difference(GUARD_SKIPS)):
+        print(
+            f"cluster promoter: {force_path} contains {unknown!r}, which is not a "
+            f"guard name and skips nothing (names: {', '.join(GUARD_SKIPS)}).",
+            file=sys.stderr,
+        )
+    return lines.intersection(GUARD_SKIPS)
+
+
+def _promotion_refusals(
+    client: Any,
+    *,
+    namespace: str,
+    presence_path: pathlib.Path | None,
+    local_ha_version: Callable[[], str | None] | None,
+) -> tuple[dict[str, str], _VersionRecord | None, str | None]:
+    """Every reason this node must not TAKE the lease, in plain words, keyed by
+    the name that skips that guard, and the two versions it was judged by: the
+    record, and this node's image.
+
+    The reasons say what was read and no more: who leads is not known here, and
+    what a mismatch means depends on it (`_situation`).
+
+    No reasons means go. A guard that was not configured (None) is not a guard and
+    contributes nothing -- bare metal and Core have no container to read a
+    label from. `bundle.py` passes both wherever it can.
+
+    All of them, not the first: an operator who fixes one and meets the next a
+    tick later has made two trips for one fault.
+    """
+    reasons: dict[str, str] = {}
+    record: _VersionRecord | None = None
+    local: str | None = None
+    if presence_path is not None and not presence_path.is_file():
+        reasons[SKIP_PRESENCE_GUARD] = (
+            f"the installer's marker {presence_path} is not visible, so the disk "
+            f"that carries the hold flag may not be mounted and this node cannot "
+            f"tell whether it is held (re-run install.sh once the disk is back; "
+            f"the marker is {presence_path.name})"
+        )
+    if local_ha_version is not None:
+        local = local_ha_version()
+        record = _read_leader_version(client, namespace)
+        if not local:
+            reasons[SKIP_VERSION_GUARD] = (
+                "this node's container image version could not be read "
+                f"(docker label {IMAGE_VERSION_LABEL}; with compose, the image must "
+                "already be on this host and pull_policy must not fetch or build one), "
+                f"and {record}"
+            )
+        elif record.version != local:
+            reasons[SKIP_VERSION_GUARD] = f"{record}, and this node's container image is {local}"
+    return reasons, record, local
+
+
+def _is_newer(this: str | None, that: str | None) -> bool | None:
+    """Whether one release is newer than another, or None if that is not known.
+
+    Plain `YYYY.M.P` releases only. A beta or a hand-made label is None, and the
+    caller must then say nothing that depends on the order.
+    """
+    parsed = []
+    for version in (this, that):
+        parts = (version or "").split(".")
+        if len(parts) != 3 or not all(p.isascii() and p.isdigit() for p in parts):
+            return None
+        parsed.append(tuple(int(p) for p in parts))
+    return parsed[0] > parsed[1]
+
+
+def _situation(
+    *,
+    record: _VersionRecord | None,
+    versions_refused: bool,
+    only_versions: bool,
+    holder: str | None,
+    holder_unknown: bool,
+    node_id: str,
+    local: str | None,
+    running: bool | None,
+    running_version: str | None,
+) -> tuple[str, str]:
+    """What a refusal means here, and what has to be true before overriding it.
+
+    `local` is the version this node would START, `running_version` the one that
+    is running, which compose can make different. `running` is None when docker
+    was not asked or did not answer.
+    """
+    peer_is_dead = "you have confirmed the peer is dead"
+    if holder_unknown:
+        return "Who holds the lease could not be read.", peer_is_dead
+    publisher = record.publisher if record is not None else None
+    # What to say about the versions: nothing, unless they are what refused.
+    version = record.version if record is not None and versions_refused else None
+    if holder is not None:
+        said = f"{holder} holds the lease; this node could not take over from it."
+        if version:
+            said += _advice_with_a_leader(version, publisher, holder=holder, local=local)
+        return said, peer_is_dead
+
+    said = "Nobody holds the lease. Nothing was stopped."
+    # This node was the last to publish, so there may be no dead peer to confirm.
+    mine = publisher == node_id
+    condition = (
+        "you have confirmed Home Assistant is not also running on another node"
+        if mine
+        else peer_is_dead
+    )
+    if running is None:
+        said += " Whether Home Assistant is running on this node is not known."
+    else:
+        said += f" Home Assistant is {'' if running else 'not '}running on this node"
+        said += f", version {running_version}." if running and running_version else "."
+    if not version:
+        return said, condition
+    if mine:
+        said += " That record is this node's own, not a peer's."
+    if running and running_version and local and running_version != local:
+        # Compose only. Nothing said about the running version would survive an
+        # `up -d`, which is also what a takeover runs.
+        return (
+            f"{said} Compose would now start {local} instead, and taking over would "
+            f"restart it on that. Put the compose image back to {running_version} first.",
+            condition,
+        )
+    if mine:
+        said += _advice_own_record(
+            version,
+            local=local,
+            running=running,
+            running_version=running_version,
+            only_versions=only_versions,
+        )
+    else:
+        said += _advice_peer_record(version, publisher, local=local, running=running)
+    return said, condition
+
+
+def _advice_with_a_leader(
+    version: str, publisher: str | None, *, holder: str, local: str | None
+) -> str:
+    if publisher != holder:
+        whose = (
+            f"That version is not {holder}'s own."
+            if publisher
+            else f"Whether that version is {holder}'s own is not known."
+        )
+        return (
+            f" {whose} {holder} publishes its own once its Home Assistant is up, if its "
+            f"release of this integration does that."
+        )
+    if local is None:
+        return ""  # the reason already says what to fix
+    # Never "go back": files a newer core has opened may not open in an older one.
+    newer = _is_newer(local, version)
+    if newer is None:
+        return " Bring both nodes to the newer of the two versions."
+    if newer:
+        return f" Update {holder} to {local}."
+    return f" Update this node to {version}."
+
+
+def _advice_own_record(
+    version: str,
+    *,
+    local: str | None,
+    running: bool | None,
+    running_version: str | None,
+    only_versions: bool,
+) -> str:
+    """This node led last. `backend.may_replace_version` corrects its record, and
+    only while Home Assistant runs here on something newer."""
+    if running is False:
+        said = " Nothing corrects it while Home Assistant is stopped here."
+        if _is_newer(version, local):
+            said += f" Prefer updating this node to {version}: its files came from that version."
+        return said
+    if running and running_version is None and local is None:
+        return ""  # an unreadable label: the reason already says what to fix
+    if running and running_version == version:
+        # Only the image can be at fault: had it been read, it would match.
+        return (
+            f" Home Assistant here already runs {version}, so there is nothing to update. "
+            f"The image a takeover would start is what could not be read: fix that."
+        )
+    newer = _is_newer(running_version, version) if running else None
+    if newer is None:
+        return (
+            f" It is corrected within about a minute if Home Assistant is running here "
+            f"on a version newer than {version}, and not otherwise."
+        )
+    if not newer:
+        return f" Nothing corrects it to an older version. Update this node to {version}."
+    # The image is that same version too (`_situation` returned already if not).
+    return " Home Assistant here corrects it within about a minute" + (
+        ", and this refusal then ends by itself." if only_versions and local else "."
+    )
+
+
+def _advice_peer_record(
+    version: str, publisher: str | None, *, local: str | None, running: bool | None
+) -> str:
+    peer = publisher or "the node that led last"
+    if running is None:
+        return (
+            f" Check that first. If it is running, leave it running, do not start {peer}, "
+            f"and do not move this node to an older version. If not, start {peer} again."
+        )
+    if running:
+        # The live node. A peer that started could promote beside it or instead of
+        # it, and a promotion here swaps nothing in while Home Assistant runs.
+        return (
+            f" Leave it running. Do not start {peer}: two could end up live. Do not move "
+            f"this node to an older version: it may not open the files here."
+        )
+    said = f" Start {peer} again if you can."
+    if local is None:
+        return said
+    newer = _is_newer(local, version)
+    if newer is None:
+        return f"{said} Do not move this node to an older version."
+    if newer:
+        return (
+            f"{said} Taking over would open its files with {local}, and {version} may not "
+            f"open them afterwards."
+        )
+    return f"{said} Or update this node to {version}."
+
+
+def _refusal_message(
+    *,
+    refusals: dict[str, str],
+    blocking: dict[str, str],
+    record: _VersionRecord | None,
+    holder: str | None,
+    holder_unknown: bool,
+    node_id: str,
+    local: str | None,
+    running: bool | None,
+    running_version: str | None,
+    forced: bool,
+    force_path: pathlib.Path,
+) -> str:
+    """The one line a refused tick prints.
+
+    A takeover command appears only where taking over is a sane thing to be
+    considering: somebody already asked for it, or nobody leads. This line
+    repeats every ten seconds on a standby whose peer is fine, and a
+    ready-made command there is an invitation to make two leaders.
+    """
+    quoted = shlex.quote(str(force_path))
+    situation, condition = _situation(
+        record=record,
+        versions_refused=SKIP_VERSION_GUARD in blocking,
+        only_versions=set(blocking) == {SKIP_VERSION_GUARD},
+        holder=holder,
+        holder_unknown=holder_unknown,
+        node_id=node_id,
+        local=local,
+        running=running,
+        running_version=running_version,
+    )
+    message = (
+        "cluster promoter: REFUSING to promote -- "
+        + "; and ".join(blocking.values())
+        + f". No lease attempt was made and nothing was started. {situation}"
+    )
+    if forced:
+        message += (
+            " A plain force-master does not override this, and it is still in place: "
+            "it takes over on the first tick these reasons clear, even from a healthy "
+            f"leader. Remove it (sudo rm {quoted}) unless you still want that."
+        )
+    if forced or (holder is None and not holder_unknown):
+        # Every guard that FIRED, not only those still blocking: `tee`
+        # replaces the file, so a name already given has to be repeated.
+        message += (
+            f" Only if {condition} and accept the above, take "
+            f"over anyway with: printf '%s\\n' {' '.join(refusals)} | sudo tee {quoted}"
+        )
+    return message
 
 
 def _promoter_key(namespace: str, node_id: str) -> str:
@@ -291,9 +808,56 @@ def decide(*, holds_lease: bool, previous: str) -> str | None:
 #: can report the machine is still able to promote (ADR-009).
 HEARTBEAT_SCRIPT = "return redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])"
 
+#: The bundle files that are IDENTICAL on every node of one release. The shell
+#: wrappers and units are rendered per node (node id, container name, config
+#: path), so hashing them would make two correct nodes disagree; the release
+#: stamp (`--bundle-version`) speaks for those instead.
+#:
+#: 🚨 Why this exists: on 2026-10-24 one file was hand-copied to one node, and
+#: the stamp -- which only a REGENERATED wrapper sends -- stayed blank on both.
+#: A declared version cannot see a hand-copy. A measured one can.
+#: `bundle.py`'s `SHARED_BUNDLE_FILES` must list the same names; a test fails if
+#: they diverge.
+SHARED_BUNDLE_FILES: tuple[str, ...] = (
+    "cluster-fileset-identity.py",
+    "cluster_promoter.py",
+    "crypto.py",
+    "fileset_pull.py",
+    "ha-device-preflight.py",
+    "lease.py",
+    "resp.py",
+    "statistics_pull.py",
+    "statistics_sync.py",
+)
+
+
+def _bundle_fingerprint(install_dir: pathlib.Path) -> str:
+    """A short digest of this node's SHARED bundle files, or "" if unreadable.
+
+    Absent files are hashed as absent rather than skipped, so a node that is
+    missing a module disagrees with one that has it. Never raises: like the
+    heartbeat that carries it, this is a diagnostic and must not change a
+    decision. "" is reported as "no fingerprint", never as a match.
+    """
+    try:
+        digest = hashlib.sha256()
+        for name in SHARED_BUNDLE_FILES:
+            path = install_dir / name
+            digest.update(name.encode() + b"\0")
+            digest.update(path.read_bytes() if path.is_file() else b"<absent>")
+            digest.update(b"\0")
+        return digest.hexdigest()[:16]
+    except Exception:  # noqa: BLE001 - a diagnostic must never fail the tick
+        return ""
+
 
 def _beat(
-    client: Any, key: str, ttl_ms: int, node_id: str = "", bundle_version: str = ""
+    client: Any,
+    key: str,
+    ttl_ms: int,
+    node_id: str = "",
+    bundle_version: str = "",
+    build: str = "",
 ) -> None:
     """Best effort, always. A failed heartbeat must never change a decision.
 
@@ -332,6 +896,7 @@ def _beat(
                 "node_id": node_id,
                 "offset_s": round((before + after) / 2 - server, 3),
                 "bundle_version": bundle_version,
+                "build": build,
                 "at": datetime.now(UTC).isoformat(),
             }
         )
@@ -340,6 +905,7 @@ def _beat(
             {
                 "node_id": node_id,
                 "bundle_version": bundle_version,
+                "build": build,
                 "at": datetime.now(UTC).isoformat(),
             }
         )
@@ -547,7 +1113,7 @@ def _recently_touched(path: pathlib.Path, window_seconds: float) -> bool:
     return age < window_seconds
 
 
-def _mark_force_used(force_path: pathlib.Path, node_id: str) -> None:
+def _mark_force_used(force_path: pathlib.Path, node_id: str, skipped: Sequence[str] = ()) -> None:
     """Record who *first* bypassed the split-brain guard, and when.
 
     Written once, not on every tick the override stays in place: the marker's
@@ -557,12 +1123,23 @@ def _mark_force_used(force_path: pathlib.Path, node_id: str) -> None:
     latter *replaces* an existing suffix, so a force file an operator names
     with a dot in it (`force.master`, say) would otherwise produce a marker
     named `force.used` instead of `force.master.used`.
+
+    A guard skip is a bypass of its own, so it gets a line even when a plain
+    force was recorded earlier -- once per set of guards, for the same reason.
     """
     used = force_path.with_name(force_path.name + ".used")
-    if used.exists():
+    suffix = f" skipped: {' '.join(skipped)}" if skipped else ""
+    if used.exists() and (
+        not skipped
+        or any(
+            line.endswith(suffix)
+            for line in used.read_text(encoding="utf-8", errors="replace").splitlines()
+        )
+    ):
         return
     stamp = datetime.now(tz=UTC).isoformat()
-    used.write_text(f"{node_id} {stamp}\n", encoding="utf-8")
+    with used.open("a", encoding="utf-8") as handle:
+        handle.write(f"{node_id} {stamp}{suffix}\n")
 
 
 def _require_identity(value: str, flag: str) -> str:
@@ -665,21 +1242,14 @@ def _hold_is_expired(hold_path: pathlib.Path) -> tuple[bool, str | None]:
 
 
 def _read_cluster_hold(client: Any, namespace: str) -> str | None:
-    """The cluster-wide hold's text, or None.
+    """The cluster-wide hold's text, or None when there is no hold.
 
-    Swallows every backend failure and answers None, matching `hold.py`'s
-    posture: a hold that switches itself on because a read failed is a cluster
-    that has quietly stopped failing over.
-
-    Safe here for a reason worth stating plainly -- a promoter that cannot
-    reach Valkey cannot take the lease either, because the lease lives in the
-    same place. So failing toward "not held" can never promote anything; it
-    can only fail to suspend a promotion that was already impossible.
+    Raises when it could not be read. This used to answer None then too, on the
+    argument that a promoter that cannot reach Valkey cannot take the lease
+    either. A store can refuse this one command (`-LOADING`, `-NOPERM`) and answer
+    the next, and that tick took a free lease straight through a hold.
     """
-    try:
-        value = client.get(_hold_key(namespace))
-    except Exception:  # noqa: BLE001 -- see the docstring; never a decision
-        return None
+    value = client.get(_hold_key(namespace))
     if value is None:
         return None
     if isinstance(value, bytes):
@@ -831,6 +1401,9 @@ def run(
     grace_reason_path: pathlib.Path | None = None,
     reconcile_backup: bool = False,
     bundle_version: str = "",
+    presence_path: pathlib.Path | None = None,
+    local_ha_version: Callable[[], str | None] | None = None,
+    running_ha_version: Callable[[], str | None] | None = None,
 ) -> int:
     """One tick: take or renew the lease, and act only on a change of it.
 
@@ -878,6 +1451,7 @@ def run(
             heartbeat_ttl_ms,
             node_id,
             bundle_version,
+            _bundle_fingerprint(install_dir),
         )
         holddown = holddown_path if holddown_path is not None else _holddown_path(state_path)
 
@@ -903,7 +1477,13 @@ def run(
                 )
                 local_held = False
 
-        cluster_text = _read_cluster_hold(client, namespace)
+        # Unreadable is not "not held", and it is not "held" either: it stops this
+        # node taking a lease, and stops nothing a leader already has.
+        hold_error: Exception | None = None
+        try:
+            cluster_text = _read_cluster_hold(client, namespace)
+        except Exception as err:  # noqa: BLE001 -- whatever it was, nothing was read
+            cluster_text, hold_error = None, err
         cluster_held = cluster_text is not None
         if cluster_held:
             assert cluster_text is not None  # narrowed by `cluster_held`
@@ -921,7 +1501,13 @@ def run(
                 cluster_held = False
 
         held = local_held or cluster_held
-        if held and not force_path.exists():
+        # Read ONCE, before the hold check it can lift, and compared again after
+        # the guards. They ask docker, which takes seconds; an operator's `rm` in
+        # that window would otherwise leave a tick that got past the hold because
+        # it was forced and then made an ORDINARY take that nobody forced.
+        force_text = _read_force(force_path)
+        forced = force_text is not None
+        if held and not forced:
             # Maintenance hold (hold.py). Renew what we have, never take what
             # is free, and never demote. Two branches collapse into one here
             # because the same file answers both questions: on the leader this
@@ -946,6 +1532,12 @@ def run(
                 scope = (
                     f"CLUSTER-WIDE maintenance hold, set {whose} -- failover is "
                     f"suspended on EVERY node until it is cleared"
+                )
+            elif hold_error is not None:
+                scope = (
+                    f"LOCAL maintenance hold ({hold_path}) -- this node is held. Whether the "
+                    f"PEER is held is not known: the CLUSTER-WIDE hold could not be read "
+                    f"({hold_error})"
                 )
             else:
                 # Names the GAP, not the scope. The previous wording -- "the peer
@@ -978,7 +1570,121 @@ def run(
                 )
             return 0
 
-        if force_path.exists():
+        if hold_error is not None and not forced:
+            print(
+                f"cluster promoter: the CLUSTER-WIDE maintenance hold could not be read "
+                f"({hold_error}), so there may be one. Until it can be read, a node that "
+                f"is not leading takes no lease, and a leader renews but does not hand over "
+                f"or stop a Home Assistant that is not answering.",
+                file=sys.stderr,
+            )
+            if previous != "MASTER":
+                # Renewing is not taking: after a reboot the state file is gone while
+                # Home Assistant serves and holds the lease. Failed, not 0, because
+                # this node cannot fail over until the hold can be read. Whether
+                # Home Assistant runs here is not asked: that is a docker call.
+                print(
+                    "cluster promoter: taking no action, as under a hold. If Home Assistant is "
+                    "running here as well, it is not stopped, even if a peer leads.",
+                    file=sys.stderr,
+                )
+                client.eval(RENEW_ONLY_SCRIPT, [key], [node_id, lease_ttl_ms(ttl)])
+                return 1
+
+        # The two promotion guards (2026-11-16). Ahead of `force-master` ON
+        # PURPOSE: force is the operator saying "the peer is gone", which is a
+        # statement about the peer. These are statements about THIS node --
+        # its image is a different Home Assistant, or it cannot see the disk
+        # its hold flag lives on -- and the peer being gone makes neither
+        # untrue. Decided 2026-12-26/27: a guard can be skipped, but only by its own
+        # name written inside the force file (GUARD_SKIPS), and it is logged.
+        #
+        # They gate a TAKE and nothing else. `previous == "MASTER"` is a
+        # renewal: a leader mid-upgrade briefly has an image that differs from
+        # the version it last published, and judging a renewal by that would
+        # demote the leader for upgrading.
+        refusals, record, local = (
+            _promotion_refusals(
+                client,
+                namespace=namespace,
+                presence_path=presence_path,
+                local_ha_version=local_ha_version,
+            )
+            if previous != "MASTER"
+            else ({}, None, None)
+        )
+        skips = _guard_skips(force_text or "", force_path) if refusals else set()
+        blocking = {name: why for name, why in refusals.items() if name not in skips}
+        # What a refusal does next depends on who holds the lease, so ask. Only
+        # once a guard has fired: the ordinary tick costs no extra round trip.
+        holder: str | None = None
+        holder_error: Exception | None = None
+        if blocking:
+            try:
+                holder = client.get(key) or None
+            except (ValkeyError, OSError) as err:
+                holder_error = err
+            if holder == node_id:
+                # Not a take. After a reboot the state file is gone from tmpfs
+                # while `unless-stopped` has Home Assistant serving and its
+                # integration holding the lease; nothing is being started, so
+                # there is nothing here to prevent.
+                blocking = {}
+
+        if forced and _read_force(force_path) != force_text:
+            print(
+                f"cluster promoter: {force_path} was changed or removed while this tick "
+                "was checking; taking no action this tick.",
+                file=sys.stderr,
+            )
+            return 0
+
+        if blocking:
+            # A store that cannot say who holds the lease fails the tick, as the
+            # lease call itself would. A forced one prints the refusal first: an
+            # operator taking over with the store down needs to see which option
+            # is missing, not just "cannot reach Valkey".
+            if holder_error is not None and not forced:
+                raise holder_error
+            running: bool | None = None
+            if holder is None and holder_error is None and inspect_container is not None:
+                # Only to say so. "Nobody leads" reads very differently on the
+                # node that is serving, and the message must not guess.
+                running = (inspect_container() or {}).get("Running")
+            running_version = running_ha_version() if running and running_ha_version else None
+            print(
+                _refusal_message(
+                    refusals=refusals,
+                    blocking=blocking,
+                    record=record,
+                    holder=holder,
+                    holder_unknown=holder_error is not None,
+                    node_id=node_id,
+                    local=local,
+                    running=running,
+                    running_version=running_version,
+                    forced=forced,
+                    force_path=force_path,
+                ),
+                file=sys.stderr,
+            )
+            if holder_error is not None:
+                raise holder_error
+            if holder is None:
+                # Nobody leads, so a Home Assistant running here may be the only
+                # one there is. Everything below that could stop it -- the
+                # unknown-state demotion, the cold-standby reconcile -- exists
+                # for a SECOND live instance, and without a leader there is none.
+                return 0
+            if held or hold_error is not None:
+                # Only the force file got this tick past the hold, and what it
+                # asked for was refused. What is left is the hold: no demotion.
+                return 0
+            # A peer leads. Falls through to `decide()` and the cold-standby
+            # reconcile, exactly as a declined lease would: a second live
+            # instance here must still be stopped.
+            holds_lease = False
+        elif forced:
             # D2's override. holds_lease is forced True unconditionally: the
             # whole point of the override is to promote when Valkey itself
             # may be unreachable, so the decision must never depend on
@@ -1003,8 +1709,26 @@ def run(
                     file=sys.stderr,
                 )
             holds_lease = True
-            _mark_force_used(force_path, node_id)
-        elif previous == "MASTER" and handover_path is not None and handover_path.is_file():
+            if hold_error is not None:
+                print(
+                    f"cluster promoter: force-master is OVERRIDING a CLUSTER-WIDE maintenance "
+                    f"hold that could not be read ({hold_error}); there may be one.",
+                    file=sys.stderr,
+                )
+            skipped = [name for name in refusals if name in skips]
+            for name in skipped:
+                print(
+                    f"cluster promoter: force-master is SKIPPING a promotion guard "
+                    f"({name}): {refusals[name]}.",
+                    file=sys.stderr,
+                )
+            _mark_force_used(force_path, node_id, skipped)
+        elif (
+            previous == "MASTER"
+            and hold_error is None  # the peer may be held, and then nobody would lead
+            and handover_path is not None
+            and handover_path.is_file()
+        ):
             # An operator asked, from the dashboard, for this node to hand the
             # cluster over. Placed BEFORE the D3 probe branch on purpose: a
             # deliberate handover must not depend on Home Assistant being
@@ -1044,6 +1768,7 @@ def run(
                 pass
         elif (
             previous == "MASTER"
+            and hold_error is None  # a planned restart under a hold looks like this too
             and not _recently_touched(state_path, base_grace)
             and not (probe if probe is not None else _probe_ha)(ha_url, PROBE_TIMEOUT_SECONDS)
             and not _grace_extended(
@@ -1268,8 +1993,9 @@ def set_cluster_hold(
     except Exception as err:  # noqa: BLE001 -- reported, not swallowed
         print(
             f"cluster promoter: could NOT raise the cluster-wide hold ({err}). "
-            "Failover is still live on every node. Fix the store, or set the "
-            "local hold on both nodes by hand before doing anything.",
+            "Treat failover as live on every node that has no local hold: fix the "
+            "store, or run `cluster-hold.sh on` on both nodes, before doing anything. "
+            "If the store was only slow, this hold may still arrive later.",
             file=sys.stderr,
         )
         return 1
@@ -1301,18 +2027,22 @@ def clear_cluster_hold(client: ValkeyClient, *, namespace: str) -> int:
 
 
 def show_cluster_hold(client: ValkeyClient, *, namespace: str) -> int:
-    """Print the cluster-wide hold, or nothing. Always exits 0.
+    """Print the cluster-wide hold, or nothing. 0 if it was read, 1 if not.
 
     Nothing, not "none": `cluster-hold.sh status` tests the output for
-    emptiness, and a node that cannot reach the store must not print a word
-    that reads like a held cluster. Exit 0 either way -- the *caller* decides
-    what a hold means for its own exit code, and conflating "no hold" with
-    "could not ask" is the absence-and-failure-share-a-signal fault.
+    emptiness, and the exit code for whether the store was read at all. Held or
+    not is no part of the exit code: the *caller* decides what a hold means for
+    its own. `main()` also exits 1 when it cannot connect.
     """
     try:
-        text = client.get(_hold_key(namespace))
-    except Exception:  # noqa: BLE001 -- silence here reads as "no hold", by design
-        return 0
+        text = _read_cluster_hold(client, namespace)
+    except Exception as err:  # noqa: BLE001 -- reported, not swallowed
+        print(
+            f"cluster promoter: could NOT read the cluster-wide hold ({err}). "
+            "There may or may not be one.",
+            file=sys.stderr,
+        )
+        return 1
     if not text:
         return 0
     reason = " ".join(
@@ -1432,6 +2162,110 @@ def _run_notify_script(cmd: list[str]) -> int:
         return 1
 
 
+#: On a forced tick: how long the store may take in all before the claim, connecting
+#: included, and how long the claim may take in all, reconnecting included.
+#: CONNECT_TIMEOUT_SECONDS bounds one socket call; TCP, TLS, AUTH, SELECT and the
+#: command are five, and a name lookup has no limit at all.
+#:
+#: 6 + 6 + 10 (docker) + 120 (notify) = 142s, and systemd kills the unit at 150s.
+#: Each is over CONNECT_TIMEOUT_SECONDS, so one stalled call still ends as itself.
+FORCED_READS_SECONDS = 6.0
+FORCED_CLAIM_SECONDS = 6.0
+
+
+def _within(seconds: float, call: Callable[[], Any]) -> Any:
+    """`call()`, or a ValkeyError once `seconds` have passed.
+
+    A thread, because nothing else bounds a name lookup or a reply that arrives a
+    byte at a time. One that overruns is abandoned: it is a daemon, and whatever
+    connection it was using must not be used again.
+    """
+    done: list[Any] = []
+    failed: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            done.append(call())
+        except BaseException as err:  # noqa: BLE001 - re-raised in the caller
+            failed.append(err)
+
+    thread = threading.Thread(target=work, name="valkey", daemon=True)
+    thread.start()
+    thread.join(max(0.0, seconds))
+    if failed:
+        raise failed[0]
+    if not done:
+        raise _StoreTooSlow(f"no answer from Valkey within {seconds:.0f}s")
+    return done[0]
+
+
+class _ForcedStore:
+    """The store, for a forced tick: once it fails to answer, only the claim asks again.
+
+    A forced tick promotes with or without the store, so waiting for it only eats
+    into the 150s systemd allows. The first failure answers for every later call:
+    the heartbeat and hold reads shrug, and the version guard reads "unknown".
+
+    Except FORCE_SCRIPT, always sent once more, on a new connection because the old
+    one may hold a late reply (`ValkeyClient`). A stalled heartbeat must not cost
+    the claim: a live peer keeps renewing a lease this node did not take, and both
+    serve.
+
+    Forced ticks only. An ordinary one cannot promote without the store: a stall
+    fails it, deciding nothing, and the next tick starts afresh. A leader renewed
+    30s ahead rides out one failed tick; after two in a row the lease expires at
+    about the moment the third one renews it, and the peer may be first.
+    """
+
+    def __init__(self, connect: Callable[[], Any]) -> None:
+        self._connect = connect
+        self._client: Any = None
+        self._err: ValkeyError | None = None
+        self._left = FORCED_READS_SECONDS
+        try:
+            self._client = self._read(connect)
+        except ValkeyError as err:
+            self._err = err
+
+    def _read(self, call: Callable[[], Any]) -> Any:
+        """Spend from the one allowance. Not a deadline: docker runs in between."""
+        started = time.monotonic()
+        try:
+            return _within(self._left, call)
+        except _StoreTooSlow as err:
+            raise _StoreTooSlow(
+                f"the store was too slow (a forced tick allows it {FORCED_READS_SECONDS:.0f}s)"
+            ) from err
+        finally:
+            self._left -= time.monotonic() - started
+
+    def _claim(self, *args: Any) -> Any:
+        if self._err is not None:
+            self.close()
+            self._client = self._connect()
+        return self._client.eval(*args)
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        def call(*args: Any) -> Any:
+            if name == "eval" and args[0] == FORCE_SCRIPT:
+                return _within(FORCED_CLAIM_SECONDS, lambda: self._claim(*args))
+            if self._err is not None:
+                raise self._err
+            try:
+                return self._read(lambda: getattr(self._client, name)(*args))
+            except ServerReplyError:
+                raise  # an answer, and the connection is still good
+            except ValkeyError as err:
+                self._err = err
+                raise
+
+        return call
+
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--redis", required=True, help="host:port")
@@ -1488,6 +2322,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         "is coming back. Empty (the default) disables the adaptive grace and "
         "falls back to the flat --probe-grace, which is correct anywhere "
         "docker cannot answer: bare metal, Core, or no CLI",
+    )
+    parser.add_argument(
+        "--compose-service",
+        default="",
+        help="set when Home Assistant is started with `docker compose up -d`: the "
+        "version guard then reads the image compose would start for this service, "
+        "not the one the existing container was made from",
+    )
+    parser.add_argument("--compose-file", default="", help="the compose project file")
+    parser.add_argument("--compose-profile", default="", help="the compose profile to enable")
+    parser.add_argument(
+        "--compose-env-file", default="", help="shell file sourced before running compose"
     )
     parser.add_argument(
         "--grace-reason-file",
@@ -1567,11 +2413,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         "side matches it — HACS updates one and not the other",
     )
     parser.add_argument(
+        "--presence-file",
+        type=pathlib.Path,
+        default=None,
+        help="marker install.sh writes beside the hold flag. A standby that "
+        "cannot see it cannot tell whether it is held -- the disk may be "
+        "unplugged -- and refuses to promote. A plain force-master does not "
+        f"override it; the line {SKIP_PRESENCE_GUARD!r} inside the force file does",
+    )
+    parser.add_argument(
         "--show-hold",
         action="store_true",
         help="print the CLUSTER-WIDE hold's reason and origin, or nothing at "
-        "all when there is none, and exit. What `cluster-hold.sh status` "
-        "reports separately from the local flag",
+        "all when there is none, and exit: 0 if the store was read, 1 if it "
+        "could not be. What `cluster-hold.sh status` reports separately from "
+        "the local flag",
     )
     # There is deliberately no --password. See resp.PASSWORD_ENV:
     # argv is world readable through `ps`, so the password arrives in the
@@ -1588,8 +2444,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     host, _, port = args.redis.partition(":")
-    try:
-        client = ValkeyClient.connect(
+
+    def connect() -> ValkeyClient:
+        return ValkeyClient.connect(
             host=host,
             port=int(port or 6379),
             username=args.username,
@@ -1600,6 +2457,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             use_tls=args.tls,
             ca_file=args.tls_ca_file,
             timeout=CONNECT_TIMEOUT_SECONDS,
+        )
+
+    one_shot = args.adopt or args.set_hold is not None or args.clear_hold or args.show_hold
+    try:
+        # force-master exists for exactly the store that cannot be reached and the
+        # peer that is dead. Exiting on a failed connection, as this did until
+        # 2026-12-27, meant the override did nothing in the one situation it is for.
+        client: Any = (
+            _ForcedStore(connect) if args.force_file.exists() and not one_shot else connect()
         )
     except ValkeyError as err:
         print(f"cluster promoter: {err}", file=sys.stderr)
@@ -1612,6 +2478,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     # true positive, which is not a distinction that matters -- a lease held
     # under --no-probe renews unconditionally either way.
     probe = (lambda _url, _timeout: True) if args.no_probe else None
+
+    # Same condition as the adaptive grace: no container named, no docker to
+    # ask, so no image to compare.
+    local_ha_version = None
+    if args.compose_service:
+        local_ha_version = _compose_image_version_reader(
+            service=args.compose_service,
+            file=args.compose_file,
+            profile=args.compose_profile,
+            env_file=args.compose_env_file,
+        )
+    elif args.ha_container:
+        local_ha_version = _image_version_reader(args.ha_container)
 
     try:
         if args.adopt:
@@ -1649,6 +2528,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             grace_reason_path=args.grace_reason_file,
             reconcile_backup=args.reconcile_backup,
             bundle_version=args.bundle_version,
+            presence_path=args.presence_file,
+            local_ha_version=local_ha_version,
+            running_ha_version=(
+                _image_version_reader(args.ha_container) if args.ha_container else None
+            ),
         )
     finally:
         # This runs from a systemd timer, forever. A socket leaked on every

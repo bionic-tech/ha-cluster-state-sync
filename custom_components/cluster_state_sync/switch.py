@@ -61,7 +61,10 @@ async def async_setup_entry(
                 cfg.get(CONF_NODE_ID) or default_node_id(),
             ),
             HandoverRequestSwitch(entry, hass.config.path()),
-        ]
+        ],
+        # Read before showing. Otherwise the hold is "unknown" until the first
+        # poll, which is what an unreadable store looks like.
+        update_before_add=True,
     )
 
 
@@ -100,7 +103,7 @@ class MaintenanceHoldSwitch(SwitchEntity):
         self._backend = backend
         self._node_id = node_id
         self._attr_unique_id = f"{entry.entry_id}_maintenance_hold_switch"
-        self._attr_is_on = False
+        self._attr_is_on = None  # unknown until the first read
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)},
             name=entry.title,
@@ -120,12 +123,22 @@ class MaintenanceHoldSwitch(SwitchEntity):
         Cluster scope is reported in preference to local when both are set,
         because it is the one that binds the peer, and "who do I go to in
         order to clear this" is the question the attributes exist to answer.
+
+        If the shared key cannot be read the scope is "unknown", and so is the
+        switch unless this node's own flag is on. Never "off": a standby takes no
+        lease while it cannot read the hold.
         """
         local_text = await self.hass.async_add_executor_job(hold_text, self._config_dir)
         local = await self.hass.async_add_executor_job(is_held, self._config_dir)
-        shared = await self._backend.read_cluster_hold() if self._backend is not None else None
+        shared, unreadable = None, False
+        if self._backend is not None:
+            try:
+                shared = await self._backend.read_cluster_hold()
+            except Exception:  # noqa: BLE001 — whatever it was, nothing was read
+                _LOGGER.debug("Could not read the cluster-wide maintenance hold", exc_info=True)
+                unreadable = True
 
-        self._attr_is_on = local or shared is not None
+        self._attr_is_on = True if local or shared is not None else None if unreadable else False
         if shared is not None:
             self._scope = "cluster"
             self._reason = reason_of(shared)
@@ -138,6 +151,8 @@ class MaintenanceHoldSwitch(SwitchEntity):
             self._scope = "none"
             self._reason = ""
             self._origin = ""
+        if unreadable:
+            self._scope = "unknown"
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Suspend failover across the cluster.
@@ -208,7 +223,9 @@ class MaintenanceHoldSwitch(SwitchEntity):
         else:
             _LOGGER.error(
                 "Maintenance hold cleared on THIS NODE ONLY — the cluster-wide hold could "
-                "not be removed, so the peer may still be holding. Clear it there too."
+                "not be removed and may still be on for every node. Once the store "
+                "answers and this switch shows on again, turn it off here. Do not clear it on "
+                "the peer instead, which could make the peer take over."
             )
         await self.async_update()
         self.async_write_ha_state()
@@ -241,7 +258,7 @@ class MaintenanceHoldSwitch(SwitchEntity):
         return stale
 
     _reason: str = ""
-    _scope: str = "none"
+    _scope: str = "unknown"
     _origin: str = ""
 
 

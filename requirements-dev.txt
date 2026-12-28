@@ -6,16 +6,32 @@
 #
 # Keep this in sync with the Python version in .github/workflows/ci.yml.
 #
-# Pinned to HA 2026.6.4 (0.13.340) because that is the series the cluster
-# actually runs. Testing against a newer core than production would be a false
-# green -- the suite would validate APIs the deployed nodes do not have.
+# Pinned to HA 2026.10.4 (0.13.375) because that is the release the serving
+# node actually runs (upgraded 2026-11-12). Testing against a different core
+# than production is a false green in either direction -- newer validates APIs
+# the deployed nodes do not have, older misses the ones they have lost.
+#
+# 🚨 The pin is no longer the `hacs.json` floor (2026.6.4). The default run
+# therefore SKIPS `test_the_declared_floor_is_the_version_the_suite_pins`, and
+# the floor is exercised only by the supported-versions matrix job in ci.yml.
+# 2026.10.4 also needs Python >= 3.14.2, not merely 3.14.
 #
 # When production moves, bump this line and re-run; `test_integration_imports`
 # is the canary for an HA API that has shifted underneath us. Never pin to a
-# harness release tracking a beta core (0.13.349+ at time of writing track the
-# 2026.8 betas) -- a failover integration should not be validated against a
-# pre-release.
-pytest-homeassistant-custom-component==0.13.340
+# harness release tracking a beta core -- a failover integration should not be
+# validated against a pre-release. Check what a harness release pins before
+# choosing it: `uv pip compile` with `homeassistant==<version>` as a constraint.
+pytest-homeassistant-custom-component==0.13.375
+
+# Home Assistant pins this in its own `package_constraints.txt`, which pip never
+# reads, so a fresh install takes the newest release instead. habluetooth 10.0.0
+# (2026-12-20) dropped `habluetooth.util.recover_adapter`, which the harness
+# patches in a fixture every test uses: all 1,481 tests errored, on a commit that
+# had been green. 7.1.2 is what HA 2026.10.4 itself ships.
+#
+# Move it with the harness pin above, to the version in that release's
+# `homeassistant/package_constraints.txt`.
+habluetooth==7.1.2
 
 # Runtime dependency of the integration — mirrored from manifest.json so tests
 # import the same client the integration will use at runtime.
@@ -28,7 +44,7 @@ hypothesis>=6.100
 
 # Minting a throwaway CA for the TLS handshake tests (H5). Declared because the
 # tests use it directly, but deliberately UNPINNED: Home Assistant pins it
-# exactly (==48.0.0 at 2026.6.4), so the version is not ours to choose. Pinning
+# exactly (==50.0.1 at 2026.10.4), so the version is not ours to choose. Pinning
 # it higher installs cleanly and then breaks the very version we test against.
 cryptography
 

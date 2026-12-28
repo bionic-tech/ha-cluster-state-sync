@@ -25,6 +25,7 @@ from custom_components.cluster_state_sync.switch import (
     HandoverRequestSwitch,
     MaintenanceHoldSwitch,
 )
+from tests.fakes import FakeBackend
 
 
 @pytest.fixture
@@ -94,6 +95,25 @@ async def test_the_hold_switch_reads_a_hold_set_outside_home_assistant(
 
     await switch.async_update()
     assert switch.is_on, "a hold set on the host did not show in the dashboard"
+
+
+async def test_a_hold_that_could_not_be_cleared_is_retried_here_not_on_the_peer(
+    hass: HomeAssistant, config_dir: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Backend(FakeBackend):
+        async def clear_cluster_hold(self) -> bool:
+            return False
+
+    backend = Backend()
+    await backend.publish_cluster_hold("work\norigin: the-peer\n")
+    switch = MaintenanceHoldSwitch(_entry(hass), config_dir, backend=backend, node_id="n")
+    switch = _wire(switch, hass, "switch.hold")
+
+    await switch.async_turn_off()
+
+    assert switch.is_on, "it is still held"
+    assert "turn it off here" in caplog.text
+    assert "Clear it there too" not in caplog.text
 
 
 # -- hand over to peer -----------------------------------------------------

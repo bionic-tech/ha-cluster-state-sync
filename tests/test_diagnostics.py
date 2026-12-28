@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from datetime import timedelta
+import json
 import logging
 import pathlib
 from unittest.mock import patch
@@ -332,6 +333,96 @@ async def test_a_cleared_marker_removes_the_repair_issue(
         await hass.async_block_till_done()
 
     assert ir.async_get(hass).async_get_issue(DOMAIN, "fileset_degraded") is None
+
+
+KEPT_OWN = "fileset_kept_own"
+
+
+def _kept_own_marker(hass: HomeAssistant) -> pathlib.Path:
+    """What the swap writes when Home Assistant was running, so nothing was swapped."""
+    marker = pathlib.Path(hass.config.path(DEGRADED_MARKER_NAME))
+    marker.write_text(
+        '{"reason": "container_running", "age_s": null, "at": "2026-12-27T00:00:00+00:00"}'
+    )
+    return marker
+
+
+async def test_a_node_that_kept_its_own_configuration_is_not_called_degraded(
+    hass: HomeAssistant, backend: FakeBackend
+) -> None:
+    """A node already serving that takes the lease keeps its live configuration.
+    That was reported as "took over using an incomplete copy", an ERROR and an
+    unknown age. But a takeover forced here while a peer led skipped the peer's
+    copy too, and nothing on disk tells the two apart, so it is still said."""
+    from homeassistant.helpers import issue_registry as ir
+
+    _kept_own_marker(hass)
+    with patch(
+        "custom_components.cluster_state_sync.alerts.AlertRouter.async_raise"
+    ) as async_raise:
+        entry = await _setup_entry_with_fileset(hass, backend)
+
+    registry = ir.async_get(hass)
+    assert registry.async_get_issue(DOMAIN, "fileset_degraded") is None
+    issue = registry.async_get_issue(DOMAIN, KEPT_OWN)
+    assert issue is not None and issue.severity is ir.IssueSeverity.WARNING
+    (raised,) = [c.args for c in async_raise.call_args_list if c.args[0] == "fileset_degraded"]
+    assert "incomplete" not in raised[2] and "kept its own configuration" in raised[2]
+    degraded = entity_id_for(hass, entry, FILESET_DEGRADED_KEY)
+    assert hass.states.get(degraded).state == "off"
+
+
+async def test_the_fileset_age_of_a_node_that_kept_its_own_is_its_publishers(
+    hass: HomeAssistant, backend: FakeBackend
+) -> None:
+    _kept_own_marker(hass)
+    entry = await _setup_entry_with_fileset(hass, backend)
+    await hass.data[DOMAIN][entry.entry_id][DATA_FILESET].async_publish()
+    await advance(hass, seconds=61)
+
+    age = hass.states.get(entity_id_for(hass, entry, FILESET_AGE_KEY))
+    assert float(age.state) >= 0
+    assert age.attributes["status"] == "publishing"
+
+
+@pytest.mark.parametrize("how", ["action", "clean-swap", "real-degradation"])
+async def test_the_kept_own_repair_goes_away(
+    hass: HomeAssistant, backend: FakeBackend, how: str
+) -> None:
+    from homeassistant.helpers import issue_registry as ir
+
+    marker = _kept_own_marker(hass)
+    entry = await _setup_entry_with_fileset(hass, backend)
+    registry = ir.async_get(hass)
+    assert registry.async_get_issue(DOMAIN, KEPT_OWN) is not None
+
+    if how == "action":
+        await hass.services.async_call(DOMAIN, SERVICE_CLEAR_DEGRADED, {}, blocking=True)
+        assert not marker.exists()
+    else:
+        if how == "clean-swap":
+            marker.unlink()
+        else:
+            marker.write_text('{"reason": "stale", "age_s": 10}')
+        with patch("custom_components.cluster_state_sync.RedisBackend", return_value=backend):
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            await hass.async_block_till_done()
+
+    assert registry.async_get_issue(DOMAIN, KEPT_OWN) is None
+    degraded = registry.async_get_issue(DOMAIN, "fileset_degraded")
+    assert (degraded is not None) is (how == "real-degradation")
+
+
+def test_the_repair_texts_exist_and_name_the_action_that_clears_them() -> None:
+    base = pathlib.Path(__file__).parent.parent / "custom_components" / DOMAIN
+    strings = json.loads((base / "strings.json").read_text(encoding="utf-8"))
+    assert strings == json.loads((base / "translations" / "en.json").read_text(encoding="utf-8"))
+    issue = strings["issues"][KEPT_OWN]
+    action = strings["services"][SERVICE_CLEAR_DEGRADED]["name"]
+    assert action in issue["description"]
+    page = (base.parent.parent / "docs" / "TROUBLESHOOTING.md").read_text(encoding="utf-8")
+    assert issue["title"] in page
+    assert f"cluster_state_sync.{SERVICE_CLEAR_DEGRADED}" in page
 
 
 async def test_fileset_degraded_binary_sensor_off_with_no_marker(

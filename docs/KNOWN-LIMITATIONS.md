@@ -43,6 +43,20 @@ missing feature.
 **What to do about it:** know which of your radios is hardwired, and decide
 whether you can live without it while the standby is serving.
 
+## A takeover loses some remembered states, and a return can lose detailed history
+
+Home Assistant's own restore file stays on the node that wrote it. An entity that
+relies on it, in a domain you do not replicate, is `unknown` after a takeover until
+its device next reports or is used. 433 MHz devices and phone sensors are typical.
+
+If you replicate long-term statistics, a node that takes back over installs a
+statistics-only database. Its full one is kept as `home-assistant_v2.db.superseded`,
+overwriting any earlier one.
+
+**What to do about it:** do not let an automation treat `unknown` as `off`. Before a
+planned handover, follow
+[keeping detailed history](releases/v0.7.0.md#keeping-detailed-history-through-a-planned-handover).
+
 ## A promoted standby has no devices you have not arranged to move
 
 It restores state. It does not conjure hardware. Anything reachable only from

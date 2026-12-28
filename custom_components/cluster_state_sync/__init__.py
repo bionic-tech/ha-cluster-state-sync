@@ -70,7 +70,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.typing import ConfigType
 
-from . import recorder_snapshot, storage
+from . import parity, recorder_snapshot, storage
 from .alerts import AlertRouter
 from .area import async_assign_area
 from .backend import ClusterBackend, RedisBackend, SnapshotEntry, default_node_id
@@ -156,8 +156,10 @@ from .const import (
     DOMAIN,
     FINAL_FLUSH_TIMEOUT,
     INTEGRATION_VERSION,
+    LEASE_TTL_SECONDS,
     LEGACY_DEFAULT_INCLUDE_DOMAINS,
     LEGACY_DEFAULT_NOTIFY_CONDITIONS,
+    MARKER_KEPT_OWN,
     MAX_ATTRIBUTE_BYTES,
     MAX_RECORDER_SNAPSHOT_MINUTES,
     MAX_RESTORE_ENTRIES,
@@ -308,6 +310,7 @@ async def _async_register_services(hass: HomeAssistant) -> None:
                 # is that they dismissed it is how a channel stops being trusted.
                 router.forget(NOTIFY_FILESET_DEGRADED)
         ir.async_delete_issue(hass, DOMAIN, "fileset_degraded")
+        ir.async_delete_issue(hass, DOMAIN, "fileset_kept_own")
 
     hass.services.async_register(DOMAIN, SERVICE_FLUSH_SNAPSHOT, _flush_snapshot)
     hass.services.async_register(DOMAIN, SERVICE_CLEAR_DEGRADED, _clear_degraded)
@@ -826,8 +829,37 @@ async def _setup_degraded_alarm(
             return None
 
     degraded_marker = await hass.async_add_executor_job(_read_degraded_marker)
-    runtime[DATA_DEGRADED_MARKER] = degraded_marker
     alerts: AlertRouter | None = runtime.get(DATA_ALERTS)
+    # Nothing was swapped because Home Assistant was already running here. Usually
+    # that is the node in use taking the lease again, and nothing is wrong. But a
+    # takeover forced here while another node led looks exactly the same on disk,
+    # and did skip that node's copy. So: said, as what it is, and not as a
+    # degraded fileset. A separate issue id, so ignoring this one cannot also
+    # silence a real degradation later.
+    kept_own = bool(degraded_marker) and degraded_marker.get("reason") == MARKER_KEPT_OWN
+    if kept_own:
+        degraded_marker = None
+        if alerts is not None:
+            await alerts.async_raise(
+                NOTIFY_FILESET_DEGRADED,
+                "Took the lease without installing the replicated configuration",
+                (
+                    "Home Assistant was already running here, so this node kept its own "
+                    "configuration. If this node was the one in use, nothing is wrong. If "
+                    "another node was, changes made there are not here."
+                ),
+            )
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            "fileset_kept_own",
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="fileset_kept_own",
+        )
+    else:
+        ir.async_delete_issue(hass, DOMAIN, "fileset_kept_own")
+    runtime[DATA_DEGRADED_MARKER] = degraded_marker
     if degraded_marker:
         if alerts is not None:
             await alerts.async_raise(
@@ -849,21 +881,60 @@ async def _setup_degraded_alarm(
             translation_key="fileset_degraded",
             translation_placeholders={"reason": str(degraded_marker.get("reason", "unknown"))},
         )
-    else:
-        # The issue registry is storage-backed and survives restarts, so
-        # creating the issue is only half the job. `strings.json` tells the
-        # operator that reloading the integration once a fresh fileset is
-        # staged clears it — without this, that is a false promise, and a
-        # fully-recovered node would carry a stale ERROR forever. Deleting an
-        # issue that does not exist is a documented no-op, so this is safe to
-        # run on every setup, degraded or not.
-        if alerts is not None:
-            await alerts.async_clear(
-                NOTIFY_FILESET_DEGRADED,
-                "Resolved: fileset is complete",
-                "This node's copy of the configuration is whole again.",
-            )
-        ir.async_delete_issue(hass, DOMAIN, "fileset_degraded")
+        return
+    # The issue registry is storage-backed and survives restarts, so
+    # creating the issue is only half the job. `strings.json` tells the
+    # operator that reloading the integration once a fresh fileset is
+    # staged clears it — without this, that is a false promise, and a
+    # fully-recovered node would carry a stale ERROR forever. Deleting an
+    # issue that does not exist is a documented no-op, so this is safe to
+    # run on every setup, degraded or not.
+    ir.async_delete_issue(hass, DOMAIN, "fileset_degraded")
+    if not kept_own and alerts is not None:
+        await alerts.async_clear(
+            NOTIFY_FILESET_DEGRADED,
+            "Resolved: fileset is complete",
+            "This node's copy of the configuration is whole again.",
+        )
+
+
+def _report_parity(
+    hass: HomeAssistant, promoters: dict[str, dict[str, Any]], *, suspect: bool = False
+) -> bool:
+    """Raise `bundle_parity` unless every node is MEASURED to run the same bundle.
+
+    The partner `bundle_version_mismatch` could not provide: that one reads a
+    declared stamp and stays silent on a blank, and on 2026-12-01 both nodes'
+    stamps were blank while one ran a decider 38 days older than the other
+    (see `parity.py`). Here a node that reports nothing is a finding, not an
+    all-clear.
+
+    An empty read (store unreachable, or no promoter beating) changes nothing
+    either way: it is not evidence of drift, and it is not evidence of parity.
+
+    Two different fingerprints are a measurement and raise at once. Anything
+    else (a missing node, a blank) can be one missed heartbeat, so it raises
+    only when the read before was bad too. `suspect` says whether it was;
+    returns the same answer about this read, for the next one.
+    """
+    if not promoters:
+        return suspect
+    view = parity.assess(promoters)
+    if view.in_sync:
+        ir.async_delete_issue(hass, DOMAIN, "bundle_parity")
+        return False
+    if len(view.distinct_builds) < 2 and not suspect:
+        return True
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        "bundle_parity",
+        is_fixable=False,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="bundle_parity",
+        translation_placeholders={"nodes": view.describe()},
+    )
+    return True
 
 
 async def _setup_bundle_check(
@@ -882,8 +953,12 @@ async def _setup_bundle_check(
     mismatch survives long enough to matter.
     """
 
+    parity_suspect = False
+
     async def _check(_now: datetime) -> None:
+        nonlocal parity_suspect
         promoters = await backend.read_promoters()
+        parity_suspect = _report_parity(hass, promoters, suspect=parity_suspect)
         stale = {
             node
             for node, entry in promoters.items()
@@ -2000,6 +2075,11 @@ async def _hold_blocks_release(
     away in milliseconds during maintenance somebody had correctly declared --
     the same one-sided failure as GOTCHAS 29, reopened at the one point where
     no promoter tick is fast enough to catch it.
+
+    🚨 **A hold that cannot be read blocks as well.** Kept wrongly, the lease costs
+    the peer up to its TTL, or the few ticks until this node's promoter reads the
+    hold and lets go. Released wrongly, it can move the house. The read is bounded,
+    because Home Assistant is waiting to stop.
     """
     # Executor, not the loop: this is blocking file I/O and Home Assistant
     # flags it as such. Cheap, but shutdown is exactly when the loop is
@@ -2007,9 +2087,18 @@ async def _hold_blocks_release(
     held, raw = await hass.async_add_executor_job(read_hold, config_dir)
     if not held and backend is not None:
         try:
-            shared = await backend.read_cluster_hold()
-        except Exception:  # noqa: BLE001 — an unreachable backend is not a hold
-            shared = None
+            shared = await asyncio.wait_for(
+                backend.read_cluster_hold(), timeout=FINAL_FLUSH_TIMEOUT
+            )
+        except Exception:  # noqa: BLE001 — not read, which is not "not held"
+            _LOGGER.warning(
+                "The cluster-wide maintenance hold could not be read, so there may be one: "
+                "keeping the cluster lease through %s instead of handing it to the peer. "
+                "If nothing renews it, it lapses in %ds.",
+                why,
+                LEASE_TTL_SECONDS,
+            )
+            return True
         if shared is not None:
             held, raw = True, f"cluster-wide, set by {hold_origin(shared) or 'an unnamed node'}"
     if not held:

@@ -1,0 +1,48 @@
+{
+  "_comment": "Input for scripts/upgrade_host_bundle.py. Non-secret values only: the two credential files are never rendered from here. List every node, the STANDBY first and the current leader last; nodes are upgraded in this order. Values must match what each node's bundle was generated with; the script refuses and names any that differ. For a plain `docker start` deployment set ha_start_mode to docker and leave out the compose_ keys. Keep your copy outside the checkout, which must be clean.",
+  "common": {
+    "redis_host": "valkey.example.lan",
+    "redis_port": 6380,
+    "redis_db": 2,
+    "redis_use_tls": true,
+    "redis_username": "cluster_state_sync",
+    "cluster_namespace": "prod",
+    "leadership_source": "lease",
+    "topology_model": "cold",
+    "fileset_enabled": true,
+    "statistics_enabled": true,
+    "ha_start_mode": "compose"
+  },
+  "nodes": [
+    {
+      "name": "standby",
+      "ssh": "admin@node-b.example.lan",
+      "cfg": {
+        "node_id": "node-b-0001",
+        "ha_container": "home-assistant-2",
+        "ha_config_path": "/srv/homeassistant",
+        "compose_file": "/srv/compose/docker-compose.yml",
+        "compose_service": "home-assistant-2",
+        "compose_profile": "automation",
+        "compose_env_file": "/srv/compose/.env",
+        "redis_tls_ca_certs": "/srv/homeassistant/ca.crt",
+        "peer_host": "node-a.example.lan"
+      }
+    },
+    {
+      "name": "leader",
+      "ssh": "admin@node-a.example.lan",
+      "cfg": {
+        "node_id": "node-a-0001",
+        "ha_container": "homeassistant",
+        "ha_config_path": "/srv/homeassistant/config",
+        "compose_file": "/srv/compose/docker-compose.yml",
+        "compose_service": "homeassistant",
+        "compose_profile": "automation",
+        "compose_env_file": "/srv/compose/.env",
+        "redis_tls_ca_certs": "/srv/homeassistant/config/ca.crt",
+        "peer_host": "node-b.example.lan"
+      }
+    }
+  ]
+}

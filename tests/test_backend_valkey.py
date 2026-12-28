@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
+import json
 import uuid
 
 import pytest
@@ -313,3 +314,118 @@ async def test_members_do_not_leak_between_namespaces(valkey_backend) -> None:
         assert set(await other.read_members()) == {"theirs"}
     finally:
         await other.close()
+
+
+# ---------------------------------------------------------------------------
+# _BOOTSTRAP_VERSION_SCRIPT -- the version guard's first answer
+# ---------------------------------------------------------------------------
+
+
+async def _record(b: RedisBackend) -> str | None:
+    from custom_components.cluster_state_sync.const import leader_version_key
+
+    return await b._client.get(leader_version_key(b._namespace))  # noqa: SLF001
+
+
+async def _published(b: RedisBackend) -> str | None:
+    raw = await _record(b)
+    return json.loads(raw)["ha_version"] if raw else None
+
+
+async def test_a_bootstrap_fills_an_absent_version_when_nobody_leads(
+    valkey_backend: RedisBackend,
+) -> None:
+    assert await valkey_backend.bootstrap_leader_version("node-a", "2026.10.4") is True
+    assert await _published(valkey_backend) == "2026.10.4"
+
+
+async def test_a_bootstrap_never_overwrites_a_published_version(
+    valkey_backend: RedisBackend,
+) -> None:
+    await valkey_backend.publish_leader_version("node-a", "2026.10.4")
+    assert await valkey_backend.bootstrap_leader_version("node-b", "2026.6.4") is False
+    assert await _published(valkey_backend) == "2026.10.4"
+
+
+@pytest.mark.parametrize("holder", ["node-a", "node-b"])
+async def test_a_bootstrap_writes_nothing_while_anyone_leads(
+    valkey_backend: RedisBackend, holder: str
+) -> None:
+    """Decided inside the store: "no leader" also reads as None when the read
+    failed, and a lease can be taken between the read and the write."""
+    assert await valkey_backend.acquire_leadership(holder) is True
+    assert await valkey_backend.bootstrap_leader_version("node-b", "2026.6.4") is False
+    assert await _published(valkey_backend) is None
+
+
+async def test_an_upgraded_node_replaces_its_own_record_when_nobody_leads(
+    valkey_backend: RedisBackend,
+) -> None:
+    """The node that led last was upgraded with the lease free. Only a leader
+    published, the guard compares every node with what was published, and so no
+    node could ever lead again."""
+    await valkey_backend.publish_leader_version("node-a", "2026.10.4")
+    assert await valkey_backend.bootstrap_leader_version("node-a", "2026.12.1") is True
+    assert await _published(valkey_backend) == "2026.12.1"
+
+
+async def test_no_other_nodes_record_is_ever_replaced(valkey_backend: RedisBackend) -> None:
+    """Older or newer. A standby that wrote its own version here would match
+    itself, and promote onto files another Home Assistant wrote."""
+    await valkey_backend.publish_leader_version("node-a", "2026.10.4")
+    for version in ("2026.6.4", "2026.12.1"):
+        assert await valkey_backend.bootstrap_leader_version("node-b", version) is False
+    assert await _published(valkey_backend) == "2026.10.4"
+
+
+async def test_a_downgraded_node_does_not_replace_its_own_record(
+    valkey_backend: RedisBackend,
+) -> None:
+    """The replicated fileset in the store is the last LEADER's. This node wrote
+    it on 2026.12.1; saying 2026.10.4 instead would let a standby on 2026.10.4
+    match, and open files written by a newer core."""
+    await valkey_backend.publish_leader_version("node-a", "2026.12.1")
+    assert await valkey_backend.bootstrap_leader_version("node-a", "2026.10.4") is False
+    assert await _published(valkey_backend) == "2026.12.1"
+
+
+@pytest.mark.parametrize("leader", ["node-a", "node-b"])
+async def test_an_upgraded_node_replaces_nothing_while_anyone_leads(
+    valkey_backend: RedisBackend, leader: str
+) -> None:
+    await valkey_backend.publish_leader_version("node-a", "2026.10.4")
+    assert await valkey_backend.acquire_leadership(leader) is True
+    assert await valkey_backend.bootstrap_leader_version("node-a", "2026.12.1") is False
+    assert await _published(valkey_backend) == "2026.10.4"
+
+
+async def test_a_record_that_changed_after_it_was_read_is_not_replaced(
+    valkey_backend: RedisBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A peer can lead, publish and die between this node's read and its write.
+    The store compares what it holds with what was read."""
+    await valkey_backend.publish_leader_version("node-a", "2026.10.4")
+    client = valkey_backend._client  # noqa: SLF001
+    read = client.get
+
+    async def then_a_peer_publishes(key: str) -> str | None:
+        raw = await read(key)
+        await valkey_backend.publish_leader_version("node-b", "2026.10.4")
+        return raw
+
+    monkeypatch.setattr(client, "get", then_a_peer_publishes)
+    assert await valkey_backend.bootstrap_leader_version("node-a", "2026.12.1") is False
+    monkeypatch.undo()
+    assert json.loads(await _record(valkey_backend))["node_id"] == "node-b"
+
+
+@pytest.mark.parametrize("raw", ["", "not json", "[]", '{"ha_version": "2026.6.4"}'])
+async def test_a_record_nobody_can_be_shown_to_own_is_left_alone(
+    valkey_backend: RedisBackend, raw: str
+) -> None:
+    from custom_components.cluster_state_sync.const import leader_version_key
+
+    key = leader_version_key(valkey_backend._namespace)  # noqa: SLF001
+    await valkey_backend._client.set(key, raw)  # noqa: SLF001
+    assert await valkey_backend.bootstrap_leader_version("node-a", "2026.12.1") is False
+    assert await _record(valkey_backend) == raw

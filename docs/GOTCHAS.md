@@ -1263,7 +1263,9 @@ So stop Home Assistant *before* promoting it, not after:
    window.
 2. Stop its `virtualhereclient.service`, so it releases the devices it has
    re-claimed.
-3. Clear the hold on it, and confirm the peer has none.
+3. Confirm the current leader holds the lease (**Cluster leader** names it). Then
+   clear the hold there, and only then here: `off` clears the cluster-wide hold too,
+   and with the lease free this node would promote beside the live one.
 4. **Current leader:** write a reason into `<config>/.cluster_sync_handover_request`.
    Its next tick releases the lease, stops HA there, and consumes the request.
 5. The target takes the free lease on its next tick and now swaps cleanly.

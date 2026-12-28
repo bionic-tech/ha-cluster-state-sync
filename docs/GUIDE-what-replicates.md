@@ -119,6 +119,11 @@ exists. `core.restore_state` is per-node and is in `DEFAULT_FILESET_EXCLUSIONS` 
 it is deliberately *not* copied between nodes, because it is a node's private
 memory of its own last run. The shared snapshot is the cross-node channel.
 
+A node that takes over does not read its own copy either: the takeover replaces the
+whole `.storage`, and the old file goes to `.storage.previous`. So an entity that
+relies on that file, in a domain you do not replicate, is `unknown` until its device
+next reports or is used. That includes a node taking back over.
+
 ---
 
 ## 3. Are we replicating every domain?
@@ -135,7 +140,7 @@ remembers across a restart:
 | `timer` | 2 | **yes** | same |
 | `input_number` | 1 | **yes** | same |
 | `input_text` | 1 | **yes** | same |
-| `sensor` | 201 | no | the device reports it; a restored value is overwritten within seconds |
+| `sensor` | 201 | no | the device reports it, usually within seconds. One that reports only when used, such as a 433 MHz or phone sensor, stays `unknown` until then |
 | `button` | 185 | no | stateless — the value is "when last pressed" |
 | `update` | 112 | no | the integration recalculates it |
 | `switch` | 86 | no | **device-backed — see below** |
@@ -253,7 +258,7 @@ reacting to something you are doing on purpose.
 **The radios** are the door keys — physically one set. They move to whoever is on
 call, and they move *before* the person arrives, because a container's view of
 `/dev` is a photograph taken at the moment it starts. One key is cut for one
-door only and never moves: the RFXTRX wired to tiger1.
+door only and never moves: a radio plugged straight into one machine.
 
 **The preflight** is checking the new house has the same sockets before you plug
 anything in.

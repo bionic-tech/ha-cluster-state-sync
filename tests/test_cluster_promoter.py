@@ -1431,6 +1431,9 @@ class HoldClient:
             return 1 if self.holder == args[0] else 0
         return 1
 
+    def get(self, _key: str) -> None:
+        """No cluster-wide hold, and nothing else recorded."""
+
     def close(self) -> None: ...
 
 

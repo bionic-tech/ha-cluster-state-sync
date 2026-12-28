@@ -100,8 +100,10 @@ Two properties keep that from being a cure worse than the disease:
 **Failover now depends on Valkey.** It already did for replication; this deepens it to the promotion
 decision itself. If Valkey is unreachable the promoter changes nothing and logs — it never infers
 leadership from silence. The escape hatch is `touch /run/cluster-sync/force-master`, which claims the
-lease unconditionally and records the bypass in `force-master.used` so a later promotion cannot
-quietly inherit it. It lives under `/run` on purpose: tmpfs clears on reboot, so a forgotten override
+lease without consulting it and records the bypass in `force-master.used` so a later promotion cannot
+quietly inherit it. It still obeys the two promotion guards added in 2026-11 (the Home Assistant version
+matches the leader's; the config disk is visible): each is skipped only by its own name written inside
+the file. A refused `force-master` stays armed until it is removed. It lives under `/run` on purpose: tmpfs clears on reboot, so a forgotten override
 cannot outlive the incident.
 
 **A wedged node with a dead peer will cycle.** Releasing the lease demotes it, which stops Home

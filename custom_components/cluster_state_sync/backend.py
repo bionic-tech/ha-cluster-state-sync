@@ -21,6 +21,7 @@ import socket
 import time
 from typing import Any
 
+from awesomeversion import AwesomeVersion, AwesomeVersionException
 import redis.asyncio as aioredis
 from redis.asyncio.sentinel import Sentinel
 
@@ -32,6 +33,7 @@ from .const import (
     fileset_manifest_key,
     hold_key,
     leader_key,
+    leader_version_key,
     meta_key,
     node_key,
     node_key_pattern,
@@ -66,6 +68,25 @@ from .lease import lease_ttl_ms
 # safe.
 _READ_SCRIPT = """
 return { redis.call('HGETALL', KEYS[1]), redis.call('GET', KEYS[2]) }
+"""
+
+#: Record a running node's version while nobody leads: when none is recorded, or
+#: in place of exactly the record it read (ARGV[2]), which `may_replace_version`
+#: approved.
+#:
+#: Checked here, not by the caller. `read_cluster_view` answers "no leader" for a
+#: failed read too, and a peer can take the lease, publish and die between a read
+#: and a write; either would let this node overwrite what a leader said.
+_BOOTSTRAP_VERSION_SCRIPT = """
+if redis.call('GET', KEYS[1]) then
+    return 0
+end
+local recorded = redis.call('GET', KEYS[2])
+if recorded and recorded ~= ARGV[2] then
+    return 0
+end
+redis.call('SET', KEYS[2], ARGV[1])
+return 1
 """
 
 _LOGGER = logging.getLogger(__name__)
@@ -296,14 +317,40 @@ class ClusterBackend(ABC):
         """
 
     @abstractmethod
+    async def publish_leader_version(self, node_id: str, ha_version: str) -> bool:
+        """Record the Home Assistant version the LEADER is running. True if it landed.
+
+        Read by a standby's promoter before it takes the lease, so a standby
+        whose image is a different Home Assistant does not start it against
+        the replicated `.storage`. No expiry: it is needed exactly when the
+        leader is dead. Only the node holding the lease may call this -- the
+        caller's rule, see `ClusterViewCoordinator`.
+
+        Never raises. A missed publish costs nothing while the last one
+        stands, and a standby that finds no version at all refuses to promote,
+        which is the safe direction.
+        """
+
+    @abstractmethod
+    async def bootstrap_leader_version(self, node_id: str, ha_version: str) -> bool:
+        """Record this node's version if NOBODY leads, and only over nothing or itself.
+
+        Only a leader publishes, and the version guard refuses to promote a
+        node until something is published. On a first install or a wiped store
+        that is a deadlock: a running node could never become leader.
+
+        The same deadlock follows when the node that led last is upgraded while
+        the lease is free, so that node may also replace its OWN record with a
+        newer version: see `may_replace_version`. Never raises.
+        """
+
+    @abstractmethod
     async def read_cluster_hold(self) -> str | None:
         """The cluster-wide hold's text, or None if there is none.
 
-        None on ANY failure, matching `hold.py`: a hold that switches itself on
-        because a read failed is a cluster that has quietly stopped failing
-        over. That is safe here for a reason worth stating -- a node that
-        cannot reach the backend cannot take the lease either, so an
-        unreadable hold can never cause a wrong promotion.
+        Raises when it could not be read, a backend with no connection included.
+        None would say "no hold": a store can refuse this read and still grant the
+        lease in the next call, and a dashboard would show failover as live.
         """
 
     @abstractmethod
@@ -382,6 +429,39 @@ class _PrebuiltSSLContext:
 
     def get(self) -> Any:
         return self.context
+
+
+def _version_payload(node_id: str, ha_version: str) -> str:
+    return json.dumps(
+        {
+            "node_id": node_id,
+            "ha_version": ha_version,
+            "at": datetime.now(tz=UTC).isoformat(),
+        }
+    )
+
+
+def may_replace_version(raw: str, node_id: str, ha_version: str) -> bool:
+    """Whether a node may replace this version record while nobody leads.
+
+    The record says which core the replicated files in the store were last
+    written by, and a standby whose image matches it will open them. So:
+
+    - only the node that wrote it. A standby that replaced a peer's record would
+      afterwards match itself;
+    - only with a NEWER version. A newer core reads and migrates older files.
+      After a downgrade the store still holds what the newer core published, and
+      an older standby would match and open it.
+
+    Anything that cannot be read or compared is False: the operator decides.
+    """
+    try:
+        record = json.loads(raw)
+        return record["node_id"] == node_id and bool(
+            AwesomeVersion(ha_version) > AwesomeVersion(record["ha_version"])
+        )
+    except (ValueError, TypeError, LookupError, AwesomeVersionException):
+        return False
 
 
 class RedisBackend(ClusterBackend):
@@ -910,20 +990,57 @@ class RedisBackend(ClusterBackend):
             )
             return False
 
-    async def read_cluster_hold(self) -> str | None:
-        """The cluster-wide hold's text — see the base class.
+    async def publish_leader_version(self, node_id: str, ha_version: str) -> bool:
+        """Record the leader's Home Assistant version — see the base class.
 
-        `debug`, not `warning`: this is read on every poll, and a backend that
-        is down is already being reported by everything else here. A warning
-        per poll would bury the one line that matters.
+        The payload shape is a wire contract with
+        `cluster_promoter._read_leader_version`, which reads `ha_version` and
+        ignores the rest; `node_id` and `at` are for a human with `valkey-cli`.
         """
         if self._client is None:
-            return None
+            return False
         try:
-            return await self._client.get(hold_key(self._namespace))
-        except Exception:  # noqa: BLE001
-            _LOGGER.debug("Could not read the cluster-wide maintenance hold", exc_info=True)
-            return None
+            await self._client.set(
+                leader_version_key(self._namespace), _version_payload(node_id, ha_version)
+            )
+            return True
+        except Exception:  # noqa: BLE001 — never crash HA on backend failure
+            _LOGGER.debug("Could not publish the leader's Home Assistant version", exc_info=True)
+            return False
+
+    async def bootstrap_leader_version(self, node_id: str, ha_version: str) -> bool:
+        """Fill an absent version, or refresh this node's own — see the base class."""
+        if self._client is None:
+            return False
+        try:
+            recorded = await self._client.get(leader_version_key(self._namespace))
+            if recorded is not None and not may_replace_version(recorded, node_id, ha_version):
+                return False
+            result = await self._client.eval(
+                _BOOTSTRAP_VERSION_SCRIPT,
+                2,
+                leader_key(self._namespace),
+                leader_version_key(self._namespace),
+                _version_payload(node_id, ha_version),
+                recorded or "",
+            )
+            written = bool(int(result))
+            if written and recorded:
+                _LOGGER.warning(
+                    "Nobody leads the cluster, and the Home Assistant version on record was "
+                    "this node's own from before an upgrade; it now says %s",
+                    ha_version,
+                )
+            return written
+        except Exception:  # noqa: BLE001 — never crash HA on backend failure
+            _LOGGER.debug("Could not bootstrap the Home Assistant version", exc_info=True)
+            return False
+
+    async def read_cluster_hold(self) -> str | None:
+        """The cluster-wide hold's text — see the base class."""
+        if self._client is None:
+            raise ConnectionError("not connected to the backend")
+        return await self._client.get(hold_key(self._namespace))
 
     async def clear_cluster_hold(self) -> bool:
         """Drop the cluster-wide hold — see the base class.
@@ -1077,7 +1194,6 @@ class RedisBackend(ClusterBackend):
         except Exception:  # noqa: BLE001 — never crash HA on backend failure
             _LOGGER.warning("Failed to read promoter heartbeats from Redis", exc_info=True)
             return set()
-
 
     async def read_promoters(self) -> dict[str, dict[str, Any]]:
         """Every beating promoter, with whatever it reported about itself.

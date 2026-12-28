@@ -82,7 +82,7 @@ from .const import (
 )
 from .crypto import derive_fileset_key
 from .handover import HANDOVER_FILENAME
-from .hold import HOLD_FILENAME
+from .hold import HOLD_FILENAME, PRESENCE_FILENAME
 
 #: The file the Valkey password is written to on the host, 0600, beside
 #: `cluster-fileset.key`.
@@ -102,6 +102,24 @@ VALKEY_PASSWORD_ENV = "CLUSTER_SYNC_VALKEY_PASSWORD"
 #: credential: one decrypts every mirrored `.storage` file, the other opens
 #: the store they are mirrored to.
 SECRET_FILENAMES: frozenset[str] = frozenset({"cluster-fileset.key", VALKEY_PASSWORD_FILENAME})
+
+#: Bundle files that are byte-identical on every node of one release -- what
+#: the promoter fingerprints into its heartbeat (`_bundle_fingerprint`), so two
+#: nodes on different code disagree even when nobody regenerated a wrapper.
+#: The promoter carries its own copy (it is stdlib-only and installed alone);
+#: a test fails if the two lists diverge, or if any name here turns out to
+#: vary between nodes.
+SHARED_BUNDLE_FILES: tuple[str, ...] = (
+    "cluster-fileset-identity.py",
+    "cluster_promoter.py",
+    "crypto.py",
+    "fileset_pull.py",
+    "ha-device-preflight.py",
+    "lease.py",
+    "resp.py",
+    "statistics_pull.py",
+    "statistics_sync.py",
+)
 
 SHEBANG = "#!/usr/bin/env bash\n"
 # An unset variable expanding to empty inside a firewall rule produces a very
@@ -151,6 +169,22 @@ PULL_MOUNTPOINT = "/opt/cluster-sync"
 #: container. Every path the wizard collects is expressed against this, because
 #: it is the only filesystem the integration can check an answer against.
 CONTAINER_CONFIG_DIR = "/config"
+
+
+#: Mirrors `cluster_promoter.IMAGE_VERSION_LABEL`; a test keeps the two equal.
+IMAGE_VERSION_LABEL = "io.hass.version"
+
+
+def _presence_host_path(cfg: dict[str, Any]) -> str:
+    """Where install.sh writes the presence marker on the HOST, or "" for nowhere.
+
+    One function, used by both the installer and the promoter's wrapper, so
+    the file one writes is the file the other is told to look for. Empty when
+    `ha_config_path` is unset -- see `_promoter_sh`.
+    """
+    if not str(cfg.get(CONF_HA_CONFIG_PATH) or "").strip("/"):
+        return ""
+    return _host_path(cfg, f"{CONTAINER_CONFIG_DIR}/{PRESENCE_FILENAME}")
 
 
 def _host_path(cfg: dict[str, Any], container_path: str) -> str:
@@ -873,6 +907,30 @@ def _compose_prefix(cfg: dict[str, Any]) -> str:
     return "".join(parts)
 
 
+def _compose_service(cfg: dict[str, Any]) -> str:
+    """The compose service that is Home Assistant on this node."""
+    return str(cfg.get(CONF_COMPOSE_SERVICE) or cfg[CONF_HA_CONTAINER])
+
+
+def _compose_flags(cfg: dict[str, Any]) -> str:
+    """The promoter arguments naming the project `_start_ha` starts, or "".
+
+    The version guard has to read the image `up -d` would use, which need not
+    be the one the existing container was made from.
+    """
+    if cfg.get(CONF_HA_START_MODE) != HA_START_COMPOSE:
+        return ""
+    flags = {
+        "--compose-service": _compose_service(cfg),
+        "--compose-file": cfg.get(CONF_COMPOSE_FILE),
+        "--compose-profile": cfg.get(CONF_COMPOSE_PROFILE),
+        "--compose-env-file": cfg.get(CONF_COMPOSE_ENV_FILE),
+    }
+    return "".join(
+        f"    {flag} {shlex.quote(str(value))} \\\n" for flag, value in flags.items() if value
+    )
+
+
 def _start_ha(cfg: dict[str, Any]) -> str:
     """The command that brings Home Assistant up on this node.
 
@@ -884,8 +942,7 @@ def _start_ha(cfg: dict[str, Any]) -> str:
     container = cfg[CONF_HA_CONTAINER]
     if cfg.get(CONF_HA_START_MODE) != HA_START_COMPOSE:
         return f"docker start {shlex.quote(container)}"
-    service = cfg.get(CONF_COMPOSE_SERVICE) or container
-    return f"{_compose_prefix(cfg)} up -d --no-deps {shlex.quote(str(service))}"
+    return f"{_compose_prefix(cfg)} up -d --no-deps {shlex.quote(_compose_service(cfg))}"
 
 
 def _stop_ha(cfg: dict[str, Any]) -> str:
@@ -901,9 +958,9 @@ def _stop_ha(cfg: dict[str, Any]) -> str:
     container = cfg[CONF_HA_CONTAINER]
     if cfg.get(CONF_HA_START_MODE) != HA_START_COMPOSE:
         return f"docker stop -t {DOCKER_STOP_TIMEOUT_SECONDS} {shlex.quote(container)}"
-    service = cfg.get(CONF_COMPOSE_SERVICE) or container
     return (
-        f"{_compose_prefix(cfg)} stop -t {DOCKER_STOP_TIMEOUT_SECONDS} {shlex.quote(str(service))}"
+        f"{_compose_prefix(cfg)} stop -t {DOCKER_STOP_TIMEOUT_SECONDS} "
+        f"{shlex.quote(_compose_service(cfg))}"
     )
 
 
@@ -1547,26 +1604,6 @@ def _fileset_swap(cfg: dict[str, Any]) -> str:
         "FAILED=0\n"
         "MARKED=0\n"
         "\n"
-        "# The cold model's one unchecked assumption, until it bit: this runs at\n"
-        "# promotion, before `docker start`, and every path below rewrites\n"
-        "# `.storage` on the premise that nothing is holding it open. A standby\n"
-        "# whose Home Assistant is still running -- left up after setup, say, or\n"
-        "# started by hand to look at something -- holds those files in memory and\n"
-        "# rewrites them on ITS shutdown (AR-0034), so the swap lands and is then\n"
-        "# silently undone. The promoted node comes up on its own old identity with\n"
-        "# a clean log and a successful promotion behind it.\n"
-        "#\n"
-        "# Refusing is the safe direction: a promotion that keeps this node's own\n"
-        "# `.storage` is a degraded promotion, which D4 already accommodates and\n"
-        "# marks. Swapping under a live process is data loss.\n"
-        "RUNNING=\"$(docker inspect -f '{{.State.Running}}' "
-        '"$CONTAINER" 2>/dev/null || true)"\n'
-        'if [ "$RUNNING" = "true" ]; then\n'
-        '    logger -t cluster-sync "refusing to swap: $CONTAINER is still running"\n'
-        '    mark "container_running"\n'
-        "    exit 0\n"
-        "fi\n"
-        "\n"
         "# First reason wins, for this run. The header above promises the specific\n"
         "# reason survives, and that used to hold by construction because every mark\n"
         "# was followed immediately by `exit 0`. The identity marks below are not --\n"
@@ -1584,6 +1621,28 @@ def _fileset_swap(cfg: dict[str, Any]) -> str:
         '        "$1" "${2:-null}" "$(date -Is)" > "$MARKER"\n'
         '    logger -t cluster-sync "fileset degraded: $1"\n'
         "}\n"
+        "\n"
+        "# The cold model's one unchecked assumption, until it bit: this runs at\n"
+        "# promotion, before `docker start`, and every path below rewrites\n"
+        "# `.storage` on the premise that nothing is holding it open. A standby\n"
+        "# whose Home Assistant is still running -- left up after setup, say, or\n"
+        "# started by hand to look at something -- holds those files in memory and\n"
+        "# rewrites them on ITS shutdown (AR-0034), so the swap lands and is then\n"
+        "# silently undone. The promoted node comes up on its own old identity with\n"
+        "# a clean log and a successful promotion behind it.\n"
+        "#\n"
+        "# Refusing is the safe direction: a promotion that keeps this node's own\n"
+        "# `.storage` is a degraded promotion, which D4 already accommodates and\n"
+        "# marks. Swapping under a live process is data loss.\n"
+        "RUNNING=\"$(docker inspect -f '{{.State.Running}}' "
+        '"$CONTAINER" 2>/dev/null || true)"\n'
+        'if [ "$RUNNING" = "true" ]; then\n'
+        '    logger -t cluster-sync "refusing to swap: $CONTAINER is still running"\n'
+        "    # Nothing is replaced, so a reason already on file still describes the\n"
+        "    # configuration in place. This milder one must not take its place.\n"
+        '    [[ -e "$MARKER" ]] || mark "container_running"\n'
+        "    exit 0\n"
+        "fi\n"
         "\n"
         "# 1. The pull writes this when a blob failed to authenticate. Checked BEFORE\n"
         '#    the "missing" case below: fileset_pull.py creates the staging directory\n'
@@ -2042,6 +2101,20 @@ def _promoter_sh(cfg: dict[str, Any]) -> str:
     # see hold.py. This is the host's view of it.
     hold_file = _host_path(cfg, f"{CONTAINER_CONFIG_DIR}/{HOLD_FILENAME}")
     handover_file = _host_path(cfg, f"{CONTAINER_CONFIG_DIR}/{HANDOVER_FILENAME}")
+    # Written by install.sh BESIDE the hold flag -- same directory, so same
+    # filesystem. A promoter that cannot see it cannot tell "no hold" from
+    # "the disk the hold lives on is not mounted", and refuses to promote.
+    #
+    # Only where `ha_config_path` is set. Without it `_host_path` has nothing
+    # to translate against and hands back `/config/...`, which no host has:
+    # the hold flag is then unreadable too, and a guard pointed at a path that
+    # can never exist would refuse every failover for a reason no installer
+    # run could clear.
+    presence_flag = (
+        f"    --presence-file {shlex.quote(_presence_host_path(cfg))} \\\n"
+        if _presence_host_path(cfg)
+        else ""
+    )
     # Why a demotion is being deferred, for the operator surface. Under /run
     # like the other volatile promoter state: an explanation from a previous
     # boot would be a claim nobody checked (ADR-008 §3).
@@ -2154,6 +2227,7 @@ def _promoter_sh(cfg: dict[str, Any]) -> str:
         '    --force-file "$FORCE_FILE" \\\n'
         '    --ha-url "$HA_URL" \\\n'
         f"    --hold-file {shlex.quote(hold_file)} \\\n"
+        f"{presence_flag}"
         f"    --handover-file {shlex.quote(handover_file)} \\\n"
         f"    --probe-grace {PROMOTER_PROBE_GRACE_SECONDS} \\\n"
         f"    --base-grace {PROMOTER_BASE_GRACE_SECONDS} \\\n"
@@ -2164,6 +2238,7 @@ def _promoter_sh(cfg: dict[str, Any]) -> str:
         # worked but told us only "old"; this says WHICH version.
         f"    --bundle-version {shlex.quote(INTEGRATION_VERSION)} \\\n"
         f"    --ha-container {shlex.quote(container)} \\\n"
+        f"{_compose_flags(cfg)}"
         f"    --grace-reason-file {shlex.quote(grace_reason_file)} \\\n"
         # COLD ONLY, and the condition is the whole safety of it. On a cold
         # standby Home Assistant is supposed to be stopped, so BACKUP with a
@@ -2739,8 +2814,9 @@ def _install_readme(cfg: dict[str, Any], warm: bool) -> str:
             "that situation — use it only once you have confirmed the peer is\n"
             "genuinely dead:\n\n",
             f"```bash\nsudo touch {VRRP_STATE_DIR}/force-master\n```\n\n",
-            "On the next tick this node promotes to MASTER unconditionally — it does\n"
-            "not consult the lease at all — and best-effort claims the lease under\n"
+            "On the next tick, unless a promotion guard refuses (below), this node\n"
+            "promotes to MASTER without consulting the lease, even under a\n"
+            "maintenance hold — and best-effort claims the lease under\n"
             "its own identity, so a healthy or later-recovered peer's own renewal is\n"
             "refused and it demotes, converging on one master. **If the peer is\n"
             "alive, or comes back while this file is still present, both nodes end\n"
@@ -2759,6 +2835,48 @@ def _install_readme(cfg: dict[str, Any], warm: bool) -> str:
             f"`{VRRP_STATE_DIR}/force-master.used` records who first used it and\n"
             "when, so a stale override is something a routine check can catch\n"
             "rather than only the next incident.\n\n",
+            "**It does not skip the two promotion guards.** A node that is not\n"
+            "already the leader refuses to promote when its Home Assistant version\n"
+            "is not shown to match the leader's, or when it cannot see the marker\n"
+            "`install.sh` wrote beside the hold flag. A plain `force-master` obeys\n"
+            "both. Each can be skipped, by its own name, written inside the file:\n\n",
+            "| Line in `force-master` | What you are accepting |\n"
+            "|---|---|\n"
+            "| `skip-version-guard` | Home Assistant may start on `.storage` written "
+            "by a different version. A newer one migrates it and the old leader may "
+            "not be able to read it again |\n"
+            "| `skip-presence-guard` | The config disk may not be mounted, and this "
+            "node may be under a hold you cannot see |\n\n",
+            "The refusal in the journal prints the exact command, for example:\n\n",
+            "```bash\nprintf '%s\\n' skip-version-guard | "
+            f"sudo tee {VRRP_STATE_DIR}/force-master\n```\n\n",
+            "**If the store is unreachable you will need `skip-version-guard`**: the\n"
+            "leader's version is kept there, so it cannot be compared. Each skip is\n"
+            "logged and recorded in `force-master.used`, and removing `force-master`\n"
+            "removes the skips with it.\n\n",
+            "**A refused `force-master` stays armed.** It is still there after the\n"
+            "refusal and takes over on the first tick the reasons clear — after an\n"
+            "image update days later, say, and even from a healthy leader. If you\n"
+            "decide against the takeover, remove the file.\n\n",
+            "**A node updated while nobody was leading** can be refused by its own\n"
+            "last record. While its Home Assistant is running and is newer than that\n"
+            "record, it corrects it within about a minute. The node then promotes by\n"
+            "itself, unless something else refuses too, such as a compose file that\n"
+            "names another image. It never replaces a record another node wrote, nor\n"
+            "its own with an older version, because the replicated files came from the\n"
+            "version on record. Those wait for you: the refusal says which case it is.\n\n",
+            f"**The version guard reads the image label `{IMAGE_VERSION_LABEL}`.** Every\n"
+            "official Home Assistant image has it. An image without it, such as one\n"
+            "you build from another base, reads as unknown and this node refuses every\n"
+            "failover until you add the label. Check with:\n\n",
+            "```bash\ndocker image inspect --format "
+            f"'{{{{ index .Config.Labels \"{IMAGE_VERSION_LABEL}\" }}}}' <image>\n```\n\n",
+            "If Home Assistant is started with `docker compose`, the guard reads the\n"
+            "image your compose file names now, not the one the existing container was\n"
+            "made from. The service needs an `image:` line, that image must already be\n"
+            "on this host (`docker compose pull` it when you upgrade the leader), and\n"
+            "`pull_policy` must not be one that fetches or builds at start (`always`,\n"
+            "`daily`, `weekly`, `every_...`, `build`); otherwise this node refuses.\n\n",
         ]
     if cfg.get(CONF_FILESET_ENABLED) and _valkey_password(cfg):
         lines += [
@@ -2955,9 +3073,10 @@ case "${{1:-status}}" in
         if "$PROMOTER" --set-hold "$REASON"; then
             echo "  failover is now SUSPENDED on EVERY node. Clear it with: $0 off"
         else
-            echo "  🚨 the LOCAL hold is set, but it could NOT be published to the" >&2
-            echo "     cluster. The peer is NOT held and may still promote. Set the" >&2
-            echo "     hold on the peer by hand, or fix the store, before rebooting." >&2
+            echo "  🚨 the LOCAL hold is set, but publishing it to the cluster could" >&2
+            echo "     NOT be confirmed. Treat the peer as NOT held: it may promote." >&2
+            echo "     Run this on the peer too, or fix the store, before rebooting." >&2
+            echo "     A slow store may still apply it: the hold may still arrive later." >&2
             exit 1
         fi
         ;;
@@ -2980,8 +3099,10 @@ case "${{1:-status}}" in
             echo "  🚨 A LOCAL flag on the PEER can only be removed ON the peer."
             echo "     Check there with: $0 status"
         else
-            echo "  🚨 the cluster-wide hold could NOT be cleared; the peer may" >&2
-            echo "     still be holding. Clear it there too." >&2
+            echo "  🚨 clearing the cluster-wide hold could NOT be confirmed. It may" >&2
+            echo "     still be on, for every node, this one included. Once the store" >&2
+            echo "     answers, run $0 off again on THIS node." >&2
+            echo "     Leave the peer alone: cleared first, it could take over." >&2
             exit 1
         fi
         ;;
@@ -2996,7 +3117,13 @@ case "${{1:-status}}" in
         fi
         # Reported separately, never merged: "held somewhere" is the answer
         # that hid the bug. Which half is set decides where you go to clear it.
-        if CLUSTER="$("$PROMOTER" --show-hold 2>/dev/null)" && [[ -n "$CLUSTER" ]]; then
+        # Could not be read is a third answer, never "off". Exit 0: no hold. 1: held.
+        # 3: nothing says held, but the cluster half could not be read.
+        # scripts/upgrade_host_bundle.py parses these lines.
+        if ! CLUSTER="$("$PROMOTER" --show-hold 2>/dev/null)"; then
+            echo "hold ??? (cluster) -> could NOT be read. Why: $PROMOTER --show-hold"
+            [[ "$RC" -ne 0 ]] || RC=3
+        elif [[ -n "$CLUSTER" ]]; then
             echo "hold ON  (cluster) -> $CLUSTER"
             RC=1
         else
@@ -3045,6 +3172,30 @@ def _install_script(cfg: dict[str, Any], filenames: list[str]) -> str:
     use_tls = bool(cfg.get(CONF_REDIS_USE_TLS))
     ca_certs = str(cfg.get(CONF_REDIS_TLS_CA_CERTS) or "") if use_tls else ""
     host_ca = shlex.quote(_host_path(cfg, ca_certs)) if ca_certs else ""
+    # Same expression as `_promoter_sh`, so the file written here is the file
+    # the promoter is told to look for.
+    presence_path = _presence_host_path(cfg)
+    marker_fs = (
+        f"df -P {config_path} 2>/dev/null"
+        """ | awk 'NR==2 {print $1 " mounted at " $6}'"""
+    )
+    presence_block = (
+        f"""
+# The promoter refuses to PROMOTE this node unless it can see this file. It
+# sits beside the maintenance hold flag, so "the marker is visible" means "the
+# disk the hold flag lives on is mounted" -- without it, an unplugged disk
+# reads exactly like "not held". Written only here, only after the .storage
+# check above, and never replicated.
+#
+# Run this installer with the config disk MOUNTED. If the line below names
+# your root filesystem and you expected a separate disk, stop: the marker has
+# gone onto the bare mountpoint and will vouch for a disk that is not there.
+run touch {shlex.quote(presence_path)}
+note "marker is on: $({marker_fs} || true)"
+"""
+        if presence_path
+        else ""
+    )
 
     # `install.sh` copies its siblings, never itself: it is already here, and
     # copying it into INSTALL_DIR would leave a stale installer beside the
@@ -3280,7 +3431,7 @@ run find {INSTALL_DIR} -maxdepth 1 -name '*.sh' -exec chmod 0755 {{}} +
 {secret_chmods}
 run install -m 0644 "$SRC/cluster-sync-tmpfiles.conf" /etc/tmpfiles.d/cluster-sync.conf
 run systemd-tmpfiles --create /etc/tmpfiles.d/cluster-sync.conf
-{adopt_block}
+{presence_block}{adopt_block}
 # ---------------------------------------------------------------------------
 say "4. Installing the systemd units"
 # ---------------------------------------------------------------------------

@@ -75,7 +75,7 @@ copy also works, and is what the rest of this phase does.
 ```bash
 # on the standby host
 git clone git@github.com:bionic-tech/ha-cluster-state-sync.git /tmp/csr
-cd /tmp/csr && git checkout v0.6.1
+cd /tmp/csr && git checkout v0.6.3
 cp -r custom_components/cluster_state_sync /path/to/config/custom_components/
 chown -R <ha-uid>:<ha-gid> /path/to/config/custom_components/cluster_state_sync
 docker restart <ha-container>

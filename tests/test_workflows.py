@@ -58,6 +58,50 @@ def test_every_referenced_repository_script_exists(workflow: pathlib.Path) -> No
     assert not missing, f"{workflow.name} runs scripts that do not exist: {missing}"
 
 
+@pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda p: p.name)
+def test_every_job_that_runs_the_suite_fetches_tags(workflow: pathlib.Path) -> None:
+    """🚨 A default checkout has no tags, and the suite refuses to run without them.
+
+    Only the per-push job fetched them. The weekly canary and every
+    supported-versions leg failed one test each, week after week, so when a real
+    break arrived the run was already red and looked no different.
+    """
+    offenders = []
+    for name, job in yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"].items():
+        steps = job.get("steps", [])
+        if not any(re.search(r"^\s*(pytest|mutmut run)\b", s.get("run", ""), re.M) for s in steps):
+            continue
+        checkouts = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+        # Depth 0 is what brings every tag; `fetch-tags` alone is not needed for it.
+        if not any((s.get("with") or {}).get("fetch-depth") == 0 for s in checkouts):
+            offenders.append(name)
+    assert not offenders, (
+        f"{workflow.name}: {offenders} run the suite from a checkout without tags. "
+        "Set `fetch-depth: 0` on their checkout step."
+    )
+
+
+@pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda p: p.name)
+def test_a_piped_check_can_still_fail(workflow: pathlib.Path) -> None:
+    """🚨 GitHub's default shell is `bash -e`, with no `pipefail`.
+
+    `python scripts/ha_compat_check.py | tee ...` therefore exits with tee's
+    status. The check could report a removed API and the step stayed green.
+    Naming the shell (`shell: bash`) is what turns `pipefail` on.
+    """
+    parsed = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+    default = parsed.get("defaults", {}).get("run", {}).get("shell")
+    offenders = [
+        f"{name}: {step.get('name', step['run'][:40])}"
+        for name, job in parsed["jobs"].items()
+        for step in job.get("steps", [])
+        if re.search(r"^\s*python scripts/[^\n|]*\|(?!\|)", step.get("run", ""), re.M)
+        and step.get("shell", default) != "bash"
+        and "pipefail" not in step["run"]
+    ]
+    assert not offenders, f"{workflow.name}: a failure is swallowed by the pipe in {offenders}"
+
+
 # -- Home Assistant's own validator, checked locally ------------------------
 #
 # `hassfest` runs only on a GitHub runner, so its findings are invisible here.

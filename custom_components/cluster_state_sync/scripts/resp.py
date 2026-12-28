@@ -86,6 +86,14 @@ class RespError(ValkeyError):
     """
 
 
+class ServerReplyError(RespError):
+    """The server answered this command with an error (`-ERR ...`).
+
+    The only failure after which the connection is still in step: one command
+    went out and exactly one whole reply came back.
+    """
+
+
 def _encode_command(args: Sequence[str]) -> bytes:
     """One command, as a RESP array of bulk strings.
 
@@ -140,7 +148,7 @@ class RespReader:
             # The server's own words, unedited: "WRONGPASS", "NOAUTH",
             # "NOPERM" and "DB index is out of range" each point at a
             # different fix, and paraphrasing them would lose that.
-            raise RespError(self._text(payload))
+            raise ServerReplyError(self._text(payload))
         if kind == b":":
             return self._number(payload)
         if kind == b"$":
@@ -155,7 +163,11 @@ class RespReader:
             count = self._number(payload)
             if count < 0:
                 return None
-            return [self.read_reply() for _ in range(count)]
+            try:
+                return [self.read_reply() for _ in range(count)]
+            except ServerReplyError as err:
+                # Not a whole reply: the rest of the array is still unread.
+                raise RespError(f"error inside an array reply: {err}") from err
         raise RespError(f"unsupported RESP reply type {kind!r}")
 
     def _read_line(self) -> bytes:
@@ -243,7 +255,18 @@ class ValkeyClient:
     `authenticate`/`select` handshake `connect` performs. Tests substitute a
     plain object with the same methods, so nothing here is on the path of
     either caller's own reconstruction/promotion logic.
+
+    🚨 **A connection that may be out of step is never used again.** Replies carry
+    no id, only an order. After a call that timed out, its late reply would answer
+    the next call, and every call after it would read the one before. A leader
+    whose hold check stalled read that check's "nothing" as its lease renewal and
+    stopped Home Assistant (reproduced on v0.6.3, 2026-12-27). So after any failure
+    but a whole error reply, every later call raises at once and sends nothing. A
+    caller that needs the store again opens a new connection.
     """
+
+    #: Why this connection must not be used again, once that is so.
+    _broken: Exception | None = None
 
     def __init__(self, sock: Any) -> None:
         self._sock = sock
@@ -334,7 +357,7 @@ class ValkeyClient:
         """
         reply = self._command("GET", key)
         if reply is not None and not isinstance(reply, str):
-            raise RespError(f"GET {key} returned {type(reply).__name__}, not a string")
+            raise self._out_of_step(f"GET {key} returned {type(reply).__name__}, not a string")
         return reply
 
     def mget(self, keys: Sequence[str]) -> list[Any]:
@@ -353,13 +376,13 @@ class ValkeyClient:
             return []
         reply = self._command("MGET", *keys)
         if not isinstance(reply, list):
-            raise RespError(f"MGET did not return an array: {reply!r}")
+            raise self._out_of_step(f"MGET did not return an array: {reply!r}")
         if len(reply) != len(keys):
             # `restore_fileset` zips this against `refs` with `strict=True`,
             # and that call sits outside every try/except in the function --
             # so a short or long array escapes `main()`'s `except PullError`
             # as a bare ValueError. Caught here, it stays inside the boundary.
-            raise RespError(f"MGET returned {len(reply)} values for {len(keys)} keys")
+            raise self._out_of_step(f"MGET returned {len(reply)} values for {len(keys)} keys")
         return reply
 
     def time(self) -> tuple[int, int]:
@@ -378,11 +401,11 @@ class ValkeyClient:
         """
         reply = self._command("TIME")
         if not isinstance(reply, list) or len(reply) != 2:
-            raise RespError(f"TIME did not return a two-element array: {reply!r}")
+            raise self._out_of_step(f"TIME did not return a two-element array: {reply!r}")
         try:
             return int(reply[0]), int(reply[1])
         except (TypeError, ValueError) as err:
-            raise RespError(f"TIME returned non-numeric values: {reply!r}") from err
+            raise self._out_of_step(f"TIME returned non-numeric values: {reply!r}") from err
 
     def delete(self, key: str) -> int:
         """DEL one key. Returns how many were removed -- 0 or 1.
@@ -398,7 +421,9 @@ class ValkeyClient:
         disagree about whether it worked.
         """
         reply = self._command("DEL", key)
-        return int(reply) if isinstance(reply, int) else 0
+        if not isinstance(reply, int):
+            raise self._out_of_step(f"DEL returned {reply!r}, not a count")
+        return reply
 
     def set(self, key: str, value: str, *, ex: int | None = None) -> None:
         """SET, with an optional expiry in seconds.
@@ -418,7 +443,9 @@ class ValkeyClient:
         args = ["SET", key, value]
         if ex is not None:
             args += ["EX", str(int(ex))]
-        self._command(*args)
+        reply = self._command(*args)
+        if reply != "OK":
+            raise self._out_of_step(f"SET returned {reply!r}, not OK")
 
     def eval(self, script: str, keys: Sequence[str], args: Sequence[str]) -> Any:
         """Run a Lua script server-side.
@@ -437,12 +464,25 @@ class ValkeyClient:
         except OSError:  # pragma: no cover - nothing sensible to do about it
             pass
 
+    def _out_of_step(self, message: str) -> RespError:
+        """A reply of the wrong shape: probably some other call's answer."""
+        self._broken = RespError(message)
+        return self._broken
+
     def _command(self, *args: str) -> Any:
+        if self._broken is not None:
+            raise RespError(f"not using this connection again after: {self._broken}")
         try:
-            self._sock.sendall(_encode_command(args))
-        except OSError as err:
-            raise RespError(f"could not send {args[0]} to Valkey: {err}") from err
-        return self._reader.read_reply()
+            try:
+                self._sock.sendall(_encode_command(args))
+            except OSError as err:
+                raise RespError(f"could not send {args[0]} to Valkey: {err}") from err
+            return self._reader.read_reply()
+        except ServerReplyError:
+            raise
+        except BaseException as err:
+            self._broken = err if isinstance(err, Exception) else RespError(type(err).__name__)
+            raise
 
     def _read_some(self) -> bytes:
         try:

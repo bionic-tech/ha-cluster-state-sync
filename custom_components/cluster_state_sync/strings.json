@@ -219,6 +219,10 @@
       "title": "Standby config fileset is degraded",
       "description": "The host-side swap could not put a fresh copy of the config fileset in place before this instance started (reason: {reason}). Decision D4 promotes anyway rather than refuse to boot, so Home Assistant is running, but integrations, devices, and the mobile app's login may be missing or out of date. Check the swap log on the host, and reload this integration once a fresh fileset has been staged and swapped in."
     },
+    "fileset_kept_own": {
+      "title": "This node kept its own configuration when it took the lease",
+      "description": "Home Assistant was already running here when this node took the lease, so the replicated configuration was not installed. If this node was the one in use, nothing is wrong. If another node was in use before, changes made there are not here: find out which node has the configuration you want before the next failover. Then run the action 'Clear the degraded marker' (cluster_state_sync.clear_degraded) to remove this message."
+    },
     "statistics_schema_mismatch": {
       "title": "Standby cannot store history: recorder schema mismatch",
       "description": "The standby refused the replicated long-term statistics because its recorder schema is a different version from this node's ({detail}). It refuses rather than guessing, because writing rows shaped for one schema into another corrupts history in a way that opens cleanly and is wrong. Its history has stopped advancing and will have a hole from now until this is fixed. Bring both nodes to the same Home Assistant version, then start the standby's Home Assistant once so its recorder migrates."
@@ -242,6 +246,10 @@
     "bundle_version_mismatch": {
       "title": "The host bundle is older than the integration",
       "description": "The host bundle on {nodes} was generated from a different version of this integration, which is now {version}. HACS updates the integration and not the host bundle, so they drift apart on an ordinary upgrade.\n\nWhile they differ, a cluster-wide maintenance hold set here is NOT read by the promoter on {nodes} — it will promote straight through a hold you have set. That is the failure this version exists to fix.\n\nRegenerate the bundle from the options flow and re-run install.sh on {nodes}."
+    },
+    "bundle_parity": {
+      "title": "The cluster's nodes are not running the same host bundle",
+      "description": "The promoters do not report matching host bundles:\n\n{nodes}\n\nThe host bundle (the scripts in /etc/cluster-sync/) is installed by hand on each host, and updating this integration does not update it. A node whose fingerprint differs, or which reports none, would make its failover decisions with different code from its peer. That is how a standby ran a 38-day-old decider unnoticed.\n\n\"Not reported\" means that node's promoter or wrapper predates this check: it is a finding, not an all-clear.\n\nRegenerate the bundle for EVERY node from the same version and install it on all of them, then wait for the next heartbeat."
     }
   },
   "options": {

@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 import logging
 from typing import Any
 
+from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
@@ -211,6 +212,22 @@ class ClusterViewCoordinator(DataUpdateCoordinator[ClusterView]):
         # sees itself and a member list is never emptier than the truth.
         await self._backend.register_node(self._node_id)
         leader, meta = await self._backend.read_cluster_view()
+        if leader == self._node_id:
+            # The standby's promoter compares this against its own container
+            # image before it takes the lease, and refuses on anything but an
+            # exact match. Published ONLY by the node the store says leads: a
+            # follower that wrote here would replace the leader's answer with
+            # its own, and the guard would compare a standby against itself.
+            # Every poll rather than once, so a store that was wiped or
+            # rebuilt has the answer back within a minute.
+            await self._backend.publish_leader_version(self._node_id, HA_VERSION)
+        elif leader is None:
+            # Nobody can lead until the right version is on record, and only a
+            # leader publishes. So a running node fills an empty record (a first
+            # install, a wiped store), or replaces its OWN after an upgrade with
+            # the lease free. The store itself checks that nobody leads; this
+            # None may just be a failed read.
+            await self._backend.bootstrap_leader_version(self._node_id, HA_VERSION)
         members = await self._backend.read_members()
         # The promoter's view, which is the ONLY view of a cold standby: its
         # Home Assistant is stopped, so it never reaches `read_members`.

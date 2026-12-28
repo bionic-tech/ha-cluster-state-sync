@@ -31,6 +31,7 @@ from typing import Any, Final
 
 from . import includes
 from .crypto import MANIFEST_AAD, blob_aad, blob_ref, derive_fileset_key, seal
+from .hold import PRESENCE_FILENAME
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -256,6 +257,10 @@ def scan(
     entries: dict[str, FileEntry] = {}
     bodies: dict[str, bytes] = {}
     total = 0
+
+    # Added here, not only to the default list: a stored list REPLACES that one,
+    # and this file must never travel (see `const.DEFAULT_FILESET_EXCLUSIONS`).
+    exclusions = (*exclusions, PRESENCE_FILENAME)
 
     for rel, path in _candidates(root, extra_paths):
         if is_excluded(rel, exclusions):

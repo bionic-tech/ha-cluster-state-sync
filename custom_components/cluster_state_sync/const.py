@@ -644,6 +644,22 @@ def node_key_pattern(namespace: str) -> str:
     return f"ha:cluster_state_sync:{namespace}:nodes:*"
 
 
+def leader_version_key(namespace: str) -> str:
+    """Return the key holding the LEADER's Home Assistant version.
+
+    Written by whichever node is leading, with no expiry, and read by a
+    standby's promoter before it takes the lease: a standby whose container
+    image is a different Home Assistant must not start it against the
+    replicated `.storage`. Mirrored in `cluster_promoter._leader_version_key`
+    (ADR-005); `test_promotion_guards.py` fails if the two drift.
+
+    No expiry on purpose. The moment this is needed is the moment the leader
+    is dead, and a key that lapsed with it would turn every real failover into
+    "unknown, refusing".
+    """
+    return f"ha:cluster_state_sync:{namespace}:leader_ha_version"
+
+
 def promoter_key(namespace: str, node_id: str) -> str:
     """This node's PROMOTER heartbeat — written by the host-side timer.
 
@@ -802,6 +818,11 @@ DEFAULT_FILESET_EXCLUSIONS: Final = (
     ".cluster_sync_statistics.db",
     ".cluster_sync_statistics_seed.db",
     ".cluster_sync_statistics_seed.db.tmp",
+    # `hold.PRESENCE_FILENAME`. It vouches that THIS node's config disk is
+    # mounted, so it must only ever be written by this node's installer: the
+    # fileset puller writes into the config path whether the disk is there or
+    # not, and a replicated marker would land on the bare mountpoint.
+    ".cluster_sync_present",
 )
 # Tier 1 measured 268 MB gross, ~187 MB after the .bak- exclusion. The cap is
 # the AR-0041 lesson: a payload that can silently grow is how you ship 92.5 GB
@@ -816,6 +837,10 @@ STAGED_DIR_NAME: Final = ".cluster_sync_staged"
 #: Written by the host-side swap script before the container starts; read by
 #: the integration at startup to raise a repair issue.
 DEGRADED_MARKER_NAME: Final = ".cluster_sync_degraded.json"
+
+#: The one marker reason that is not a bad copy: Home Assistant was running, so
+#: the swap installed nothing and this node kept its own live configuration.
+MARKER_KEPT_OWN: Final = "container_running"
 
 #: Written by `ha_device_preflight.py` when it disables a config entry whose
 #: hardware is absent. Lives in `.storage/`, beside the file it edits.

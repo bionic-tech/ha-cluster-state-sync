@@ -121,9 +121,8 @@ class LeadershipMonitor:
         the hold down with it -- during exactly the backend maintenance a hold
         is most wanted for.
 
-        Neither read raises. `read_hold` answers None on any failure, and a
-        node that cannot reach the backend cannot take the lease either, so
-        failing toward "not held" here can never promote anything.
+        Raises if the shared key could not be read. That is not "not held": see
+        `_from_lease`, which then takes nothing.
         """
         local = self._config_dir is not None and await self._hass.async_add_executor_job(
             is_held, self._config_dir
@@ -134,7 +133,15 @@ class LeadershipMonitor:
 
     async def _from_lease(self) -> bool:
         try:
-            held = await self.async_is_held()
+            try:
+                held = await self.async_is_held()
+            except Exception:  # noqa: BLE001 — unknown, so renew and never take
+                _LOGGER.warning(
+                    "Could not read the cluster-wide maintenance hold, so there may be one: "
+                    "renewing the lease if this node has it, not taking a free one",
+                    exc_info=True,
+                )
+                held = True
             if held:
                 # Maintenance hold: renew what we hold, never take what is
                 # free. A standby that claims the lease here is the failover

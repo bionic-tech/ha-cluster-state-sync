@@ -45,6 +45,12 @@ import pathlib
 #: it sorts out of the way, and matching `.cluster_sync_staged`'s convention.
 HOLD_FILENAME = ".cluster_sync_hold"
 
+#: Written by `install.sh` beside the hold flag, and never removed. It carries
+#: no state of its own: it exists so the promoter can tell "there is no hold
+#: file" from "the disk the hold file lives on is not mounted", which are the
+#: same reading without it. A standby that cannot see this refuses to promote.
+PRESENCE_FILENAME = ".cluster_sync_present"
+
 
 def hold_path(config_dir: str) -> pathlib.Path:
     """Where the flag lives, given whichever view of the config dir you have.

@@ -1467,6 +1467,45 @@ def test_swap_refuses_a_failed_verification_and_installs_nothing(
     assert marker["reason"] == "verify_failed"
 
 
+def test_swap_marks_and_skips_while_home_assistant_is_running(tmp_path: pathlib.Path) -> None:
+    """The guard called `mark` above the line that defines it: bash printed
+    "command not found", went on to `exit 0`, and the one signal of a degraded
+    promotion was never written. Asserting that the call is in the text, as
+    `test_bundle.py` did, cannot see that; running it can."""
+    config = tmp_path / "config"
+    config.mkdir()
+    _make_staged_storage(config, age_seconds=5)
+    _make_live_storage(config)
+    script = _install_swap(tmp_path, _fileset_cfg(config))
+    _stub_bin(tmp_path / "bin", "docker", "#!/bin/sh\necho true\n")
+
+    result = _run(script, tmp_path / "bin")
+
+    assert (result.returncode, result.stderr) == (0, "")
+    assert _marker(config)["reason"] == "container_running"
+    assert (config / ".storage" / "auth").read_text() == "node-B-own-tokens", "nothing swapped"
+
+
+def test_a_skipped_swap_does_not_overwrite_an_earlier_degraded_reason(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The configuration in place is still the one that reason is about. A node that
+    promoted without its fileset and then takes the lease again while serving must
+    not have that alarm replaced by the milder one."""
+    config = tmp_path / "config"
+    config.mkdir()
+    _make_staged_storage(config, age_seconds=5)
+    earlier = '{"reason":"no_staged_fileset","age_s":null,"at":"2026-12-01T00:00:00+00:00"}\n'
+    (config / ".cluster_sync_degraded.json").write_text(earlier)
+    script = _install_swap(tmp_path, _fileset_cfg(config))
+    _stub_bin(tmp_path / "bin", "docker", "#!/bin/sh\necho true\n")
+
+    result = _run(script, tmp_path / "bin")
+
+    assert (result.returncode, result.stderr) == (0, "")
+    assert (config / ".cluster_sync_degraded.json").read_text() == earlier
+
+
 def test_swap_marks_and_skips_when_nothing_is_staged(tmp_path: pathlib.Path) -> None:
     config = tmp_path / "config"
     config.mkdir()

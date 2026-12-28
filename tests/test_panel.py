@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import shutil
+import subprocess
 
 import pytest
 
@@ -219,6 +221,42 @@ def test_the_hold_toggle_is_wired_to_the_switch_not_the_sensor() -> None:
     js = PANEL_JS.read_text(encoding="utf-8")
     assert "maintenance_hold__switch" in js
     assert "callService" in js and '"switch"' in js
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node to run the panel's code")
+@pytest.mark.parametrize(
+    ("state", "says", "buttons"),
+    [
+        ("on", "SUSPENDED", ["true"]),
+        ("off", "failover live", ["false"]),
+        ("unknown", "not known", ["false", "true"]),
+        ("unavailable", "not known", ["false", "true"]),
+    ],
+)
+def test_the_hold_row_never_says_failover_is_live_when_it_is_not_known(
+    state: str, says: str, buttons: list[str]
+) -> None:
+    """`data-hold-on` is what a click reads: "true" clears the hold, "false" sets it."""
+    script = (
+        "globalThis.HTMLElement = class {}; globalThis.customElements = "
+        "{ get: () => undefined, define: () => {} };\n"
+        f"{PANEL_JS.read_text(encoding='utf-8')}\n"
+        "const p = Object.create(ClusterStatusPanel.prototype);\n"
+        f"const sw = {{ entity_id: 'switch.x', state: '{state}' }};\n"
+        "console.log(p._holdRow({ maintenance_hold__switch: sw }));\n"
+        "console.log(p._holdTag({ maintenance_hold: sw }));"
+    )
+    ran = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=30)
+    assert ran.returncode == 0, ran.stderr
+    assert says in ran.stdout
+    assert ("failover live" in ran.stdout) is (state == "off")
+    assert re.findall(r'data-hold-on="(\w+)"', ran.stdout) == buttons
+    assert ("HOLD" in ran.stdout) is (state != "off")
+
+
+def test_the_node_heading_carries_the_hold_tag() -> None:
+    heading = PANEL_JS.read_text(encoding="utf-8").split("<h2>${this._esc(realNode)}", 1)[1]
+    assert "this._holdTag(e)" in heading.split("</h2>", 1)[0]
 
 
 def test_the_module_url_carries_a_content_hash() -> None:

@@ -190,25 +190,19 @@ async def test_a_local_hold_still_works_when_the_backend_is_down(
     assert await monitor.async_is_held() is True
 
 
-async def test_an_unreadable_cluster_hold_reads_as_not_held(
-    hass, tmp_path: pathlib.Path
+@pytest.mark.parametrize("leading", [False, True])
+async def test_an_unreadable_cluster_hold_renews_and_never_takes(
+    hass, tmp_path: pathlib.Path, leading: bool
 ) -> None:
-    """Fails toward NOT holding, matching hold.py -- and safely.
-
-    A hold that switches itself on because a read failed is a cluster that has
-    quietly stopped failing over. That posture is safe here for a reason worth
-    stating: a node that cannot reach the store cannot take the lease either,
-    so failing this way can never promote anything.
-    """
     backend = FakeBackend()
+    if leading:
+        assert await backend.acquire_leadership(NODE_B)
     backend.hold_raises = True
 
     monitor = LeadershipMonitor(
         hass, backend, node_id=NODE_B, source="lease", config_dir=str(tmp_path)
     )
-    with pytest.raises(ConnectionError):
-        await backend.read_cluster_hold()
-    assert await monitor._from_lease() is False
+    assert await monitor._from_lease() is leading
 
 
 # --------------------------------------------------------------------------
@@ -400,15 +394,15 @@ def test_show_hold_prints_NOTHING_when_there_is_none(capsys) -> None:
     assert capsys.readouterr().out == ""
 
 
-def test_show_hold_stays_silent_and_succeeds_when_the_store_is_unreachable(capsys) -> None:
-    """Absence and failure must not share a signal — so neither prints.
+def test_show_hold_fails_and_prints_no_hold_when_the_store_is_unreachable(capsys) -> None:
+    """Absence and failure must not share a signal.
 
-    Exit 0 either way: the CALLER decides what a hold means for its own exit
-    code, and conflating "no hold" with "could not ask" here would hand
-    `cluster-hold.sh` a hold it invented.
+    Nothing on stdout, so no hold is invented, and a non-zero exit, so
+    `cluster-hold.sh status` does not report "no hold" either.
     """
-    assert cluster_promoter.show_cluster_hold(ExplodingClient(), namespace="prod") == 0
-    assert capsys.readouterr().out == ""
+    assert cluster_promoter.show_cluster_hold(ExplodingClient(), namespace="prod") == 1
+    said = capsys.readouterr()
+    assert said.out == "" and "unreachable" in said.err
 
 
 def test_a_cluster_hold_read_survives_bytes_from_the_store() -> None:
@@ -423,14 +417,11 @@ def test_a_cluster_hold_read_survives_bytes_from_the_store() -> None:
     assert cluster_promoter._hold_origin(text) == NODE_A
 
 
-def test_an_unreachable_store_reads_as_no_cluster_hold() -> None:
-    """Safe here for a stated reason, not by luck.
-
-    A promoter that cannot reach Valkey cannot take the lease either, because
-    the lease lives in the same place. So failing toward "not held" can never
-    promote anything.
-    """
-    assert cluster_promoter._read_cluster_hold(ExplodingClient(), "prod") is None
+def test_an_unreachable_store_is_not_read_as_no_cluster_hold() -> None:
+    """None means "there is no hold". What a failed read permits is `run()`'s
+    decision: see `test_unreadable_hold.py`."""
+    with pytest.raises(ConnectionError):
+        cluster_promoter._read_cluster_hold(ExplodingClient(), "prod")
 
 
 # --------------------------------------------------------------------------
@@ -654,21 +645,22 @@ async def test_the_backend_clears_the_hold() -> None:
     assert await be.read_cluster_hold() is None
 
 
-async def test_the_backend_never_raises_on_a_dead_store() -> None:
-    """Degrades, never crashes Home Assistant — but reports the write failures.
+async def test_the_backend_on_a_dead_store() -> None:
+    """Writes answer False, so the caller can say so out loud.
 
-    `read` answers None (fails toward not-held); `publish` and `clear` answer
-    False so the caller can say so out loud.
+    Reading the hold is the exception: None would mean "there is no hold".
     """
     be = _redis_backend(_AsyncExploding())
-    assert await be.read_cluster_hold() is None
+    with pytest.raises(ConnectionError):
+        await be.read_cluster_hold()
     assert await be.publish_cluster_hold("x") is False
     assert await be.clear_cluster_hold() is False
 
 
-async def test_a_backend_with_no_client_holds_nothing() -> None:
+async def test_a_backend_with_no_client_does_not_say_there_is_no_hold() -> None:
     be = _redis_backend(None)
-    assert await be.read_cluster_hold() is None
+    with pytest.raises(ConnectionError):
+        await be.read_cluster_hold()
     assert await be.publish_cluster_hold("x") is False
     assert await be.clear_cluster_hold() is False
 

@@ -199,11 +199,27 @@ class ClusterStatusPanel extends HTMLElement {
     const ro = e.maintenance_hold;
     if (!sw) return this._row("Maintenance hold", ro, { goodWhen: "off" });
     const on = sw.state === "on";
+    if (!on && sw.state !== "off") {
+      // The store could not be read. Neither label below would be true, so say
+      // so and offer both.
+      const button = (label, isOn) =>
+        `<button class="toggle" data-hold-entity="${this._esc(sw.entity_id)}"
+                 data-hold-on="${this._esc(isOn)}">${this._esc(label)}</button>`;
+      return `<div class="row"><span>Maintenance hold</span>
+        <span><b class="warn">not known</b>
+        ${button("suspend", false)} ${button("resume", true)}</span></div>`;
+    }
     return `<div class="row"><span>Maintenance hold</span>
       <button class="toggle ${on ? "on" : ""}"
               data-hold-entity="${this._esc(sw.entity_id)}" data-hold-on="${on}">
         ${on ? "SUSPENDED — click to resume" : "failover live — click to suspend"}
       </button></div>`;
+  }
+
+  _holdTag(e) {
+    const st = e.maintenance_hold && e.maintenance_hold.state;
+    if (!st || st === "off") return "";
+    return ` <span class="tag hold">${st === "on" ? "HOLD" : "HOLD?"}</span>`;
   }
 
   /* Handing over is the one action here that moves the house between machines,
@@ -339,7 +355,6 @@ class ClusterStatusPanel extends HTMLElement {
           .map((node) => {
             const e = nodes[node];
             const leader = e.is_leader && e.is_leader.state === "on";
-            const held = e.maintenance_hold && e.maintenance_hold.state === "on";
             /* 🚨 AR-0055. The heading must come from the entity's ATTRIBUTE, not
              * from its id.
              *
@@ -361,7 +376,7 @@ class ClusterStatusPanel extends HTMLElement {
             return `
       <div class="card ${leader ? "leader" : ""}">
         <h2>${this._esc(realNode)}${leader ? ' <span class="tag">LEADER</span>' : ""}${
-              held ? ' <span class="tag hold">HOLD</span>' : ""
+              this._holdTag(e)
             }${
               renamed
                 ? ` <span class="tag stale" title="Entity ids came from the peer's replicated registry (AR-0055)">ids say ${this._esc(node)}</span>`

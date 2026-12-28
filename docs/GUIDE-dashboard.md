@@ -96,6 +96,16 @@ configuration, restarting a container it depends on.
 Turn it on, do the work, turn it off. While it is on the node keeps a lease it already holds and
 never takes a free one — so a restart does not become a handover.
 
+**Turning it off also clears the cluster-wide hold**, which may be all that holds the other node. Do
+it on the node that was leading, and first:
+[the order](GUIDE-infrastructure.md#clearing-the-hold-the-leader-first), which also covers a
+leader whose host is off, or whose Home Assistant is stopped.
+
+**"Not known"** (state `unknown`) means the store could not be read, so there may be a cluster-wide
+hold. It is not "off": a standby takes no lease until it can read it. Both buttons still work, and
+each sets or clears this node's own hold at once. The cluster-wide half needs the store, so read
+the state again once the store answers.
+
 **When not to use it:** never leave it on. A held node cannot fail over, so it is not protected. If
 you walk away with it on, you have no cluster — just two computers.
 
@@ -172,7 +182,8 @@ healthy again, and the marker comes straight back if the underlying condition pe
 
 1. Exactly one node says **Is leader: on**, and **Cluster leader** agrees.
 2. **Members seen** equals your number of nodes.
-3. **Maintenance hold** is off on both, unless you are mid-maintenance.
+3. **Maintenance hold** is off on both, unless you are mid-maintenance. *Not known* is not off: the
+   store could not be read, and the standby would not take over.
 4. **Config refs NOT replicated** is zero.
 5. **Fileset degraded** is off.
 6. Snapshot ages are minutes, not hours — unless the house has genuinely been idle.

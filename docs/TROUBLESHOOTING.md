@@ -272,8 +272,104 @@ sudo /etc/cluster-sync/cluster-hold.sh off
 ```
 
 The hold makes the node renew-only: it keeps a lease it already has and never
-takes a free one. Both nodes read the same flag file, from the container and
-from the host.
+takes a free one. `off` also clears the cluster-wide hold, so run it on the leader
+first, and on the other node only once the leader is confirmed:
+[the order](GUIDE-infrastructure.md#clearing-the-hold-the-leader-first), which also
+says what to do if the leader's host is off, or Home Assistant is stopped on it.
+
+`cluster-hold.sh status` exits 0 with no hold and 1 when held. `hold ??? (cluster)`
+means the store could not be read, so there may be a cluster-wide hold; the exit code
+is then 3, or 1 if this node's own hold is on. Until it can be read, a node that is not
+leading takes no lease, and the dashboard shows the hold as *unknown*. Releases up to
+0.6.3 print "no cluster-wide hold", and show it as off, in that case.
+
+---
+
+## A node says `REFUSING to promote`
+
+**Symptom.** Every ten seconds, in the journal of a node that is not leading:
+
+```bash
+journalctl -u cluster-promoter -n 5 --no-pager
+```
+
+```
+cluster promoter: REFUSING to promote -- the Home Assistant version on record is
+2026.12.1, published by node-a, and this node's container image is 2026.10.4. ...
+```
+
+**What it means.** This node will not take over until the reason is gone. The
+leader, if there is one, is not affected. Nothing is broken by waiting, but **you
+have no failover while it says this**.
+
+**Why it refuses.** It cannot show that taking over is safe. Read the first
+sentence of the line, then find it here:
+
+| It says | Do this |
+|---|---|
+| `the Home Assistant version on record is X, published by <peer>`, and this node's image is another | Go forward, never back to an older version: it may not open files a newer one has used. What to do depends on the case, see below |
+| the same, but `That record is this node's own` | This node led last and was changed while nobody was leading. Wait only if the line says it `corrects it within about a minute`. Otherwise see below |
+| `Compose would now start X instead` | Home Assistant runs one version here and the compose file names another. Put the compose file back to the running version, then read the new line |
+| `no Home Assistant version is on record` | Update the integration on the leader and give it a minute. With no leader, any running node fills this in |
+| `the Home Assistant version on record could not be read` | The store is the problem, not the versions. Bring it back |
+| `this node's container image version could not be read` | The image has no `io.hass.version` label, or with compose it is not on this host yet: `docker compose pull`. Your generated `INSTALL.md` has the details |
+| `the installer's marker ... is not visible` | The disk with your Home Assistant configuration is probably not mounted. Mount it. Do not create the file by hand while it is unmounted: it vouches for that disk. If the disk is there, run `install.sh` again |
+
+**The versions differ and the record is the peer's:**
+
+- **A peer leads.** Update whichever node is older.
+- **Nobody leads, Home Assistant is stopped here.** Start the peer again. If this node
+  is the older one, updating it also works.
+- **Nobody leads, Home Assistant is running here.** It may be the only one live, so
+  leave it running. Do not start the peer: it could take over beside this node. Once
+  you are sure the peer is dead, take over as below. This node keeps its own files.
+
+**Nobody leads and the reason cannot be fixed.** The line then ends with the exact
+command that takes over anyway. Check what it asks you to check first: that the
+peer is dead or, when the record is this node's own, that Home Assistant is not
+also running on the other node. Then run it as printed. Each check has its own
+name, so the command skips only what was refused, and it is logged.
+
+If this node's own record is **newer** than its image, someone went back a version.
+The replicated files came from the newer one, so prefer going forward again.
+
+**You created `force-master` and it still refuses.** A plain `force-master` does
+not skip these checks. **It also stays armed**: it is not used up by a refusal, and
+it takes over on the first tick the reasons clear, days later if need be, even from
+a healthy leader. If you no longer want the takeover, remove it:
+
+```bash
+sudo rm /run/cluster-sync/force-master
+```
+
+**Not seeing the line proves nothing during maintenance.** A held node does not run
+these checks. Compare the versions yourself before you lift the hold.
+
+---
+
+## This node kept its own configuration when it took the lease
+
+**Symptom.** A repair with that title, and an alert `Took the lease without
+installing the replicated configuration`.
+
+**Why.** Home Assistant was already running here when this node took the lease.
+Replacing its files under it would damage them, so the replicated copy was not
+installed.
+
+**Which case is it?**
+
+- **This node was the one in use** (it was rebooted, or nobody held the lease for a
+  while). Nothing is wrong: its own configuration is the current one.
+- **Another node was in use**, and you forced this one to take over or it had been
+  started by hand. Changes made on the other node are not here. Both copies still
+  exist: decide which one you want before the next failover replaces one of them.
+
+**Clear it** once you know: run the action `cluster_state_sync.clear_degraded`, or
+**Clear degraded** on the generated dashboard. The next promotion that does install
+the copy clears it too.
+
+If the repair is `Standby config fileset is degraded` instead, the copy was missing,
+old or damaged. That one is real.
 
 ---
 
@@ -481,7 +577,7 @@ failure becomes visible.
 | **Cluster leader** | Which node does — by name, from the store, so both nodes agree or visibly do not. |
 | **Cluster members** | How many nodes have checked in recently. |
 | **Clock skew** | The spread between members' clocks. The restore's max-age window is meaningless once this is large, so it warns well before that cliff. |
-| **Maintenance hold** | Whether failover is currently suspended here. |
+| **Maintenance hold** | Whether failover is currently suspended here. *Unknown* means the store could not be read: there may be a cluster-wide hold, and a standby does not take over until it can tell. |
 
 **Go-bag (config replication)**
 

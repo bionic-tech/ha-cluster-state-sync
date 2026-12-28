@@ -92,3 +92,66 @@ def test_failure_is_swallowed_so_setup_survives(monkeypatch) -> None:
 
     monkeypatch.setattr(area.dr, "async_get", _boom)
     assert asyncio.run(area.async_assign_area(object(), SimpleNamespace(entry_id="e1"))) is None
+
+
+# ---------------------------------------------------------------------------
+# The lookup itself. Home Assistant 2026.10 stopped treating a device
+# identifier as unique across config entries and deprecated
+# `async_get_device` (it stops working in 2027.8.0). The replacement,
+# `async_get_device_by_identifier`, does not exist on the declared floor
+# (2026.6.4), so the code has to pick whichever the running core offers.
+#
+# The fakes above have ONLY the old method, so the five tests above are also
+# the floor-path tests. The ones below cover the new path.
+# ---------------------------------------------------------------------------
+
+
+class _DevicesWithBoth(_Devices):
+    """A registry offering both lookups, where the deprecated one must not run."""
+
+    def __init__(self, device):
+        super().__init__(device)
+        self.by_identifier_calls: list[tuple] = []
+
+    def async_get_device(self, identifiers):  # noqa: ARG002
+        raise AssertionError("the deprecated lookup ran although the new one exists")
+
+    def async_get_device_by_identifier(self, identifier, config_entry_id):
+        self.by_identifier_calls.append((identifier, config_entry_id))
+        return self._device
+
+
+def test_the_new_lookup_is_preferred_and_scoped_to_this_entry(monkeypatch) -> None:
+    devices = _DevicesWithBoth(SimpleNamespace(id="dev1", area_id=None))
+    areas = _Areas(existing=None)
+    result = _run(object(), SimpleNamespace(entry_id="e1"), devices, areas, monkeypatch)
+    assert result == "area_new"
+    assert devices.by_identifier_calls == [((area.DOMAIN, "e1"), "e1")]
+    assert devices.updated == {"device_id": "dev1", "area_id": "area_new"}
+
+
+async def test_against_the_real_registry_without_the_deprecated_call(hass, caplog) -> None:
+    """The fakes cannot say whether the real registry accepts the call.
+
+    Runs against whatever core is installed. On a core that has deprecated
+    `async_get_device`, calling it either logs a usage report or raises (which
+    `async_assign_area` swallows, returning None) -- so both assertions below
+    reject the old call, by different routes.
+    """
+    from homeassistant.helpers import area_registry as ar
+    from homeassistant.helpers import device_registry as dr
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    entry = MockConfigEntry(domain=area.DOMAIN, data={})
+    entry.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(area.DOMAIN, entry.entry_id)}
+    )
+    assert device.area_id is None, "control: the device must start unfiled"
+
+    area_id = await area.async_assign_area(hass, entry)
+
+    assert area_id is not None
+    assert ar.async_get(hass).async_get_area(area_id).name == area.AREA_NAME
+    assert dr.async_get(hass).async_get(device.id).area_id == area_id
+    assert "async_get_device`, which is deprecated" not in caplog.text

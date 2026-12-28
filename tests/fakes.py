@@ -10,9 +10,14 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
+import json
 from typing import Any
 
-from custom_components.cluster_state_sync.backend import ClusterBackend, SnapshotEntry
+from custom_components.cluster_state_sync.backend import (
+    ClusterBackend,
+    SnapshotEntry,
+    may_replace_version,
+)
 
 
 class FakeBackend(ClusterBackend):
@@ -32,6 +37,8 @@ class FakeBackend(ClusterBackend):
         self.fail_writes = False
         self.lease_holder: str | None = None
         self.lease_raises = False
+        # Every (node_id, ha_version) a node published as leader, in order.
+        self.leader_versions: list[tuple[str, str]] = []
         # The cluster-wide maintenance hold. `cluster_hold_expires_at` is an
         # absolute epoch second, mirroring the real key's PX: an automatic
         # hold carries one, an operator's hold does not.
@@ -112,6 +119,22 @@ class FakeBackend(ClusterBackend):
         if self.lease_holder is None:
             self.lease_holder = node_id
         return self.lease_holder == node_id
+
+    async def publish_leader_version(self, node_id: str, ha_version: str) -> bool:
+        self.leader_versions.append((node_id, ha_version))
+        return True
+
+    async def bootstrap_leader_version(self, node_id: str, ha_version: str) -> bool:
+        """The same answers as the real one, whose Lua `test_backend_valkey.py` runs."""
+        if not self.connected or self.lease_holder:
+            return False
+        if self.leader_versions:
+            owner, version = self.leader_versions[-1]
+            recorded = json.dumps({"node_id": owner, "ha_version": version})
+            if not may_replace_version(recorded, node_id, ha_version):
+                return False
+        self.leader_versions.append((node_id, ha_version))
+        return True
 
     async def register_node(self, node_id: str) -> float | None:
         self.members[node_id] = {"node_id": node_id, "offset_s": self.offset_s}

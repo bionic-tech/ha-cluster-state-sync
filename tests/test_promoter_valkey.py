@@ -11,16 +11,20 @@ the whole session.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import pathlib
 import uuid
 
 import pytest
 
+from custom_components.cluster_state_sync.backend import RedisBackend
 from custom_components.cluster_state_sync.lease import (
     FORCE_SCRIPT,
     LEASE_SCRIPT,
     RELEASE_SCRIPT,
     lease_ttl_ms,
 )
+from custom_components.cluster_state_sync.scripts import cluster_promoter
 from custom_components.cluster_state_sync.scripts.resp import ValkeyClient
 
 
@@ -112,3 +116,54 @@ def test_the_release_script_deletes_only_our_own_claim(
     promoter_client.eval(RELEASE_SCRIPT, [key], ["node-a"])
     assert promoter_client.get(key) is None
     assert promoter_client.eval(LEASE_SCRIPT, [key], ["node-b", ttl]) == 1
+
+
+async def test_a_node_upgraded_while_nobody_leads_gets_to_lead_again(
+    promoter_client: ValkeyClient, valkey_server: tuple[str, int], tmp_path: pathlib.Path
+) -> None:
+    """Both halves against one real store. Each was right on its own, and
+    together they left a cluster that no node could ever lead: only a leader
+    published, and only a node matching what was published could lead."""
+    namespace = f"t{uuid.uuid4().hex[:12]}"
+    host, port = valkey_server
+    backend = RedisBackend(namespace=namespace, host=host, port=port, db=0, secret="s")
+    await backend.connect()
+
+    def tick(node: str, image: str) -> list[str]:
+        ran: list[str] = []
+        state = tmp_path / node
+        state.write_text("BACKUP\n")
+
+        def notify(cmd: list[str]) -> int:
+            ran.append(pathlib.Path(cmd[0]).name)
+            state.write_text("MASTER\n")
+            return 0
+
+        local: Callable[[], str] = lambda: image  # noqa: E731
+        cluster_promoter.run(
+            promoter_client,
+            namespace=namespace,
+            node_id=node,
+            ttl=30,
+            state_path=state,
+            install_dir=tmp_path,
+            force_path=tmp_path / "force-master",
+            runner=notify,
+            local_ha_version=local,
+        )
+        return ran
+
+    try:
+        await backend.publish_leader_version("node-a", "2026.10.4")  # then node-a stops leading
+        assert tick("node-a", "2026.12.1") == [], "upgraded, and refused by its own record"
+
+        # The peer cannot talk itself in, whatever it runs.
+        assert await backend.bootstrap_leader_version("node-b", "2026.12.1") is False
+        assert tick("node-b", "2026.12.1") == []
+
+        # node-a's running Home Assistant polls.
+        assert await backend.bootstrap_leader_version("node-a", "2026.12.1") is True
+        assert tick("node-b", "2026.10.4") == [], "an old standby is refused all the same"
+        assert tick("node-a", "2026.12.1") == ["notify_master.sh"]
+    finally:
+        await backend.close()
